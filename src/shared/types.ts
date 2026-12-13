@@ -368,6 +368,8 @@ export interface Api {
   searchSessions(query: string, temp: boolean, source: SessionSource): Promise<SearchResponse>
   find(text: string, forward: boolean, findNext: boolean): void
   stopFind(): void
+  /** Whether both side panels are hidden, which lets the window get narrower */
+  setCompactWindow(on: boolean): void
   onFindResult(cb: (r: FindResult) => void): () => void
   onProjectsChanged(cb: () => void): () => void
   /** A subagent transcript of this session file changed */

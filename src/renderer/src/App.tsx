@@ -82,6 +82,10 @@ export default function App() {
     writeFlag(RIGHTBAR_OPEN_KEY, open)
   }, [])
 
+  useEffect(() => {
+    window.api.setCompactWindow(collapsed && !rightOpen)
+  }, [collapsed, rightOpen])
+
   const openPanel = useCallback(
     (view: PanelView) => {
       setPanelView(view)

@@ -67,12 +67,34 @@ function applyTitleBarOverlay(): void {
 const ZOOM_MIN = -3
 const ZOOM_MAX = 4
 
+/** Narrowest window while a side panel shows, and while both are hidden and only the conversation is left */
+const MIN_WIDTH = 860
+const MIN_WIDTH_COMPACT = 600
+const MIN_HEIGHT = 520
+/** Both side panels are hidden; the page reports it. Assumed until then, so a narrow saved window opens as it was. */
+let compact = true
+
+/** Sets the narrowest width for what the page shows, and widens a window that is now below it. */
+function applyMinWidth(): void {
+  if (!win) return
+  // The compact width is what the title bar's buttons need, and they scale with the zoom.
+  const min = compact ? Math.min(MIN_WIDTH, Math.round(MIN_WIDTH_COMPACT * win.webContents.getZoomFactor())) : MIN_WIDTH
+  win.setMinimumSize(min, MIN_HEIGHT)
+  if (win.isMaximized() || win.isMinimized() || win.isFullScreen()) return
+  const b = win.getBounds()
+  if (b.width >= min) return
+  // Grows to the right; moved left when that would leave the screen.
+  const area = screen.getDisplayMatching(b).workArea
+  win.setBounds({ ...b, width: min, x: Math.max(area.x, Math.min(b.x, area.x + area.width - min)) })
+}
+
 function setZoom(level: number): void {
   if (!win) return
   const z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, level))
   win.webContents.setZoomLevel(z)
   store.setZoom(z)
   applyTitleBarOverlay()
+  applyMinWidth()
 }
 
 let win: BrowserWindow | null = null
@@ -106,8 +128,8 @@ function createWindow(): void {
     width: saved?.width ?? 1280,
     height: saved?.height ?? 820,
     ...(saved && boundsVisible(saved) ? { x: saved.x, y: saved.y } : {}),
-    minWidth: 860,
-    minHeight: 520,
+    minWidth: MIN_WIDTH_COMPACT,
+    minHeight: MIN_HEIGHT,
     show: false,
     backgroundColor: t.bg,
     title: 'Agent History Manager',
@@ -132,6 +154,8 @@ function createWindow(): void {
   }
   win.on('resize', saveBounds)
   win.on('move', saveBounds)
+  // A window maximized while narrow may have to be wider than it was once it is restored.
+  win.on('unmaximize', applyMinWidth)
   win.on('closed', () => {
     win = null
   })
@@ -458,6 +482,10 @@ function registerIpc(): void {
     if (text) win?.webContents.findInPage(text, { forward, findNext })
   })
   ipcMain.on('find:stop', () => win?.webContents.stopFindInPage('clearSelection'))
+  ipcMain.on('window:compact', (_e, on: boolean) => {
+    compact = on === true
+    applyMinWidth()
+  })
 }
 
 // Where settings, the index cache and Chromium caches live. Must be set before the single-instance lock and

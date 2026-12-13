@@ -27,6 +27,7 @@ const api: Api = {
   searchSessions: (query, temp, source) => ipcRenderer.invoke('sessions:search', query, temp, source),
   find: (text, forward, findNext) => ipcRenderer.send('find:start', text, forward, findNext),
   stopFind: () => ipcRenderer.send('find:stop'),
+  setCompactWindow: (on) => ipcRenderer.send('window:compact', on),
   onFindResult: (cb) => {
     const h = (_e: unknown, r: FindResult): void => cb(r)
     ipcRenderer.on('find:result', h)
