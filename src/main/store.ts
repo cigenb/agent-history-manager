@@ -1,4 +1,4 @@
-import { promises as fs, readFileSync, writeFileSync } from 'node:fs'
+import { promises as fs, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import type { UiState } from '../shared/types'
 
 export interface WindowBounds {
@@ -45,6 +45,8 @@ export class Store {
     const saved = this.data.ui.language
     return {
       ...this.data.ui,
+      // Grok is no longer offered in the sidebar; a saved choice of it falls back to Claude Code.
+      source: this.data.ui.source === 'grok' ? 'claude' : this.data.ui.source,
       language: saved === 'zh' || saved === 'en' ? saved : (systemLocale.toLowerCase().startsWith('zh') ? 'zh' : 'en'),
     }
   }
@@ -64,7 +66,13 @@ export class Store {
     if (this.timer) clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       this.timer = null
-      void fs.writeFile(this.path, JSON.stringify(this.data, null, 2)).catch(() => undefined)
+      // Written beside the file and renamed over it: a crash mid-write must not leave half a file, which would
+      // reset the order, expanded projects and window position.
+      const temp = this.path + '.tmp'
+      void fs
+        .writeFile(temp, JSON.stringify(this.data, null, 2))
+        .then(() => fs.rename(temp, this.path))
+        .catch(() => undefined)
     }, 300)
   }
 
@@ -73,7 +81,8 @@ export class Store {
     clearTimeout(this.timer)
     this.timer = null
     try {
-      writeFileSync(this.path, JSON.stringify(this.data, null, 2))
+      writeFileSync(this.path + '.tmp', JSON.stringify(this.data, null, 2))
+      renameSync(this.path + '.tmp', this.path)
     } catch {
       /* best effort on quit */
     }

@@ -1,7 +1,9 @@
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate as yieldLoop } from 'node:timers/promises'
 import { searchTerms } from '../shared/search'
 import type { ProjectSummary, SearchHit, SearchResponse, SearchResult, SessionSource, SessionVersion } from '../shared/types'
+import { agySearchText } from './antigravity'
 import { codexHistoryMarks, codexSearchText } from './codex'
 import { grokSearchText, grokUpdatesFile } from './grok'
 import {
@@ -112,6 +114,7 @@ export class SearchIndex {
 
   private fileOf(source: SessionSource, v: SessionVersion): string {
     if (source === 'codex') return 'codex:' + v.id
+    if (source === 'antigravity') return `agy:${v.dir}:${v.id}`
     return source === 'grok' ? grokUpdatesFile(v) : join(PROJECTS_DIR, v.dir, v.id + '.jsonl')
   }
 
@@ -138,16 +141,32 @@ export class SearchIndex {
 
   private async refresh(projects: ProjectSummary[]): Promise<void> {
     const wanted = new Set<string>()
-    const codexMarks = projects.some((p) => p.source === 'codex') ? codexHistoryMarks() : new Map<string, number>()
+    // A database another app is rewriting, or one whose schema changed, must not take the other sources' search
+    // down with it: the conversation keeps its earlier text.
+    let codexMarks = new Map<string, number>()
+    try {
+      if (projects.some((p) => p.source === 'codex')) codexMarks = codexHistoryMarks()
+    } catch {
+      /* Codex index unreadable */
+    }
     for (const p of projects) {
       for (const s of p.sessions) {
         for (const v of s.versions) {
           const file = this.fileOf(p.source, v)
           wanted.add(file)
-          if (p.source === 'codex') {
-            // Keyed on the thread's newest history row; `size` holds that mark.
-            const mark = codexMarks.get(v.id) ?? 0
-            if (this.files.get(file)?.size !== mark) this.files.set(file, textOf(codexSearchText(v.id), mark, 0))
+          if (p.source === 'codex' || p.source === 'antigravity') {
+            // Keyed on the thread's newest history row, or the conversation's last change; `size` holds that mark.
+            const mark = p.source === 'codex' ? (codexMarks.get(v.id) ?? 0) : v.lastActivity
+            if (this.files.get(file)?.size !== mark) {
+              try {
+                this.files.set(file, textOf(p.source === 'codex' ? await codexSearchText(v.id) : agySearchText(v.dir, v.id), mark, 0))
+              } catch {
+                /* unreadable right now */
+              }
+              // These reads are synchronous; the main process also runs the window's input, so it must not
+              // read every conversation in one go.
+              await yieldLoop()
+            }
             continue
           }
           try {

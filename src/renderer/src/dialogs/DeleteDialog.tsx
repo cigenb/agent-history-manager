@@ -1,5 +1,5 @@
 import { useT, translateError } from '../i18n'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { DeleteItem, DeleteKind, DeletePlan, DeleteTarget } from '../../../shared/types'
 import GraphCanvas from './GraphCanvas'
 import { ChevronRight, FileText, Folder } from '../components/Icons'
@@ -23,11 +23,18 @@ function formatBytes(n: number): string {
 
 const sum = (xs: DeleteItem[]) => xs.reduce((n, x) => n + x.bytes, 0)
 
+/**
+ * Kinds that cannot be deselected. Grok's CLI deletes everything at once. An Antigravity conversation's folder
+ * and UI entries cannot go while the conversation itself stays.
+ */
+const kindLocked = (plan: DeletePlan, kind: DeleteKind, residue: boolean): boolean =>
+  plan.mode === 'grok' || (plan.mode === 'agy' && !residue && kind === 'sessions')
+
 
 const shortPath = (p: string) => p.replace(/^[a-z]:\\Users\\[^\\]+/i, '~')
 
 /** Files open their containing folder; folders open themselves. */
-const folderOf = (p: string) => (/\.[a-z0-9]+$/i.test(p) ? p.replace(/[\\/][^\\/]+$/, '') : p)
+const folderOf = (p: string) => (/\.[a-z0-9-]+$/i.test(p) ? p.replace(/[\\/][^\\/]+$/, '') : p)
 
 export default function DeleteDialog({
   request,
@@ -36,20 +43,26 @@ export default function DeleteDialog({
 }: {
   request: DeleteRequest
   onCancel: () => void
-  onConfirm: (target: DeleteTarget, kinds: DeleteKind[]) => Promise<void>
+  /** Resolves to false when nothing was deleted because the plan changed; the dialog then shows the new plan */
+  onConfirm: (target: DeleteTarget, kinds: DeleteKind[], confirmed: string[]) => Promise<boolean>
 }) {
   const t = useT()
   const [plan, setPlan] = useState<DeletePlan | null>(null)
-  // Codex and Grok store different things under the same kinds.
-  const source = request.target.projectKey.startsWith('codex:') ? 'codex' : request.target.projectKey.startsWith('grok:') ? 'grok' : 'claude'
+  // The sources store different things under the same kinds.
+  const key = request.target.projectKey
+  const source = key.startsWith('codex:') ? 'codex' : key.startsWith('agy:') ? 'agy' : key.startsWith('grok:') ? 'grok' : 'claude'
   const KINDS: { kind: DeleteKind; label: string }[] = [
-    { kind: 'sessions', label: source === 'codex' ? t.kindCodexThreads : t.kindSessions },
-    { kind: 'artifacts', label: source === 'codex' ? t.kindCodexImages : source === 'grok' ? t.kindGrokSubagents : t.kindArtifacts },
+    { kind: 'sessions', label: source === 'codex' ? t.kindCodexThreads : source === 'agy' ? t.kindAgyConversations : t.kindSessions },
+    {
+      kind: 'artifacts',
+      label: source === 'codex' ? t.kindCodexImages : source === 'grok' ? t.kindGrokSubagents : source === 'agy' ? t.kindAgyBrain : t.kindArtifacts,
+    },
     { kind: 'history', label: t.kindHistory },
     { kind: 'temp', label: t.kindTemp },
     { kind: 'memory', label: t.kindMemory },
     { kind: 'output', label: t.kindOutput },
-    { kind: 'cache', label: t.kindCodexCache },
+    { kind: 'unverified', label: t.kindUnverified },
+    { kind: 'cache', label: source === 'codex' ? t.kindCodexCache : source === 'agy' ? t.kindAgyCache : t.kindClaudeHistory },
   ]
   const [chosen, setChosen] = useState<Set<DeleteKind>>(new Set())
   /** Kind whose exact paths are shown as a third column */
@@ -61,14 +74,29 @@ export default function DeleteDialog({
   const isProject = request.target.kind === 'project'
   const isResidue = request.target.kind === 'residue'
 
+  /**
+   * `prev`: the plan being replaced and what was checked in it. A kind that was already listed keeps the user's
+   * choice; a kind that is new follows the plan's default; a kind that cannot be deselected is always on.
+   */
+  const loadPlan = useCallback(
+    (prev?: { listed: Set<DeleteKind>; chosen: Set<DeleteKind> }) =>
+      window.api
+        .planDelete(request.target)
+        .then((p) => {
+          const kinds = [...new Set(p.items.map((i) => i.kind))]
+          setPlan(p)
+          setChosen(new Set(kinds.filter((k) => kindLocked(p, k, isResidue) || (prev?.listed.has(k) ? prev.chosen.has(k) : !p.unchecked?.includes(k)))))
+        })
+        .catch(() => {
+          // Nothing to confirm against: the old plan must not stay on screen.
+          setPlan(null)
+          setError(t.requestFailed)
+        }),
+    [request, t, isResidue],
+  )
   useEffect(() => {
-    void window.api.planDelete(request.target)
-      .then((p) => {
-        setPlan(p)
-        setChosen(new Set(p.items.map((i) => i.kind).filter((k) => !p.unchecked?.includes(k)))) // selected by default unless the plan says otherwise
-      })
-      .catch((e: Error) => setError(e.message))
-  }, [request])
+    void loadPlan()
+  }, [loadPlan])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onCancel()
@@ -148,7 +176,7 @@ export default function DeleteDialog({
                       <input
                         type="checkbox"
                         checked={on}
-                        disabled={plan.mode === 'grok'}
+                        disabled={kindLocked(plan, g.kind, isResidue)}
                         title={on ? t.deselectKind : t.selectKind}
                         onChange={() => toggle(g.kind)}
                         onClick={(e) => e.stopPropagation()}
@@ -173,7 +201,9 @@ export default function DeleteDialog({
             {plan.blocked ? (
               <p className="modal-error">{translateError(t, plan.blocked)}</p>
             ) : plan.mode ? (
-              <p className="mem-del-note">{(plan.mode === 'grok' ? t.grokDeleteNote : t.codexDeleteNote)(formatBytes(total))}</p>
+              <p className="mem-del-note">
+                {(plan.mode === 'grok' ? t.grokDeleteNote : plan.mode === 'agy' ? t.agyDeleteNote : t.codexDeleteNote)(formatBytes(total))}
+              </p>
             ) : (
               <p className="mem-del-note">
                 {t.recycleBefore(formatBytes(total))}
@@ -194,7 +224,11 @@ export default function DeleteDialog({
             disabled={!plan || !!plan.blocked || chosen.size === 0 || busy}
             onClick={async () => {
               setBusy(true)
-              await onConfirm(request.target, [...chosen])
+              const shown = plan?.items.filter((i) => chosen.has(i.kind)).map((i) => i.path) ?? []
+              if (await onConfirm(request.target, [...chosen], shown)) return
+              setError(t.planChanged)
+              await loadPlan({ listed: new Set(plan?.items.map((i) => i.kind)), chosen })
+              setBusy(false)
             }}
           >
             {busy ? (progress?.total ? t.deletingProgress(progress.done, progress.total) : t.deleting) : plan?.mode ? t.deletePermanently : t.moveToRecycleBin}

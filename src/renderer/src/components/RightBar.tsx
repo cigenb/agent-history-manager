@@ -6,6 +6,7 @@ import { TurnList } from './ChatView'
 import { displayPath, type PreviewDoc } from './DocEditCard'
 import { ChevronLeft, ChevronRight } from './Icons'
 import Markdown, { type LineMark } from './Markdown'
+import { PathScopeProvider } from './PathLink'
 import { lineDiff } from '../lib/diff'
 
 /** What the right panel shows: the session's subagents and MCP calls, one subagent, or a Markdown file. */
@@ -177,6 +178,13 @@ function AgentView({
   /** Same idea as the conversation's pin: held until the user scrolls, re-applied as heights settle. */
   const pin = useRef<'bottom' | number | null>(null)
   const placed = useRef(false)
+  // The card in the list knows what the transcript alone cannot: that the session received the subagent's result.
+  const card = useMemo(
+    () => detail.turns.flatMap((x) => (x.kind === 'assistant' ? x.agents : [])).find((a) => a.id === agentId),
+    [detail, agentId],
+  )
+  const run = data ? (card && card.state !== 'open' ? { ...data.run, state: card.state } : data.run) : undefined
+  const running = run?.state === 'open'
 
   useEffect(() => {
     let active = true
@@ -203,9 +211,9 @@ function AgentView({
   useLayoutEffect(() => {
     if (!data || placed.current) return
     placed.current = true
-    pin.current = data.run.state === 'open' ? 'bottom' : data.turns.length - 1
+    pin.current = running ? 'bottom' : data.turns.length - 1
     apply()
-  }, [data])
+  }, [data, running])
 
   useEffect(() => {
     const el = bodyRef.current
@@ -225,7 +233,6 @@ function AgentView({
     }
   }, [])
 
-  const run = data?.run
   const openAgent = (id: string) => onView({ kind: 'agent', id })
   return (
     <>
@@ -251,14 +258,16 @@ function AgentView({
           {data && (
             <>
               <ActivityLists turns={data.turns} live={live} onOpenAgent={openAgent} />
-              <TurnList
-                turns={data.turns}
-                base={detail.path}
-                hitTurn={-1}
-                hitReveal={null}
-                onPreviewDoc={onPreviewDoc}
-                onImage={noImage}
-              />
+              <PathScopeProvider base={detail.path} files={detail.files}>
+                <TurnList
+                  turns={data.turns}
+                  base={detail.path}
+                  hitTurn={-1}
+                  hitReveal={null}
+                  onPreviewDoc={onPreviewDoc}
+                  onImage={noImage}
+                />
+              </PathScopeProvider>
             </>
           )}
         </div>
@@ -366,7 +375,11 @@ function DocView({
         <div className="doc-view-content">
           {file === undefined && <div className="empty-hint">{t.loading}</div>}
           {file === null && <div className="empty-hint">{t.docUnreadable}</div>}
-          {file && <Markdown text={content} marks={marks} />}
+          {file && (
+            <PathScopeProvider base={file.path.replace(/[\\/][^\\/]*$/, '').replace(/^[A-Za-z]:$/, '$&\\')} files={detail.files}>
+              <Markdown text={content} marks={marks} />
+            </PathScopeProvider>
+          )}
         </div>
       </div>
     </>

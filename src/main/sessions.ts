@@ -1,6 +1,6 @@
-import { createReadStream, promises as fs } from 'node:fs'
+import { createReadStream, promises as fs, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type {
   AgentDetail,
   AgentRun,
@@ -18,13 +18,46 @@ type AssistantTurn = Extract<Turn, { kind: 'assistant' }>
 
 export const PROJECTS_DIR = join(homedir(), '.claude', 'projects')
 
+/** Session files are named after the session's UUID */
+export const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
 /** Claude Code's folder name for a working directory: every non-alphanumeric character becomes '-'. */
 export function projectFolderName(path: string): string {
   return path.replace(/[^a-zA-Z0-9]/g, '-')
 }
 
+/**
+ * The folder Claude Code keys a project's memory on: the root of the git repository holding the path, so sessions
+ * started in subfolders of a repository share one memory folder, and a worktree shares its main repository's.
+ * Outside a repository, and for a folder that no longer exists, it is the path itself. Only local drive paths are
+ * looked at: probing a network path makes Windows authenticate to that host.
+ */
+export function memoryRoot(path: string): string {
+  if (!/^[A-Za-z]:[\\/]/.test(path)) return path
+  for (let dir = path; ; ) {
+    try {
+      const git = join(dir, '.git')
+      if (statSync(git).isDirectory()) return dir
+      // A worktree's `.git` is a file pointing into the main repository's `.git/worktrees/<name>`.
+      const main = /^gitdir:\s*(.+?)[\\/]\.git[\\/]worktrees[\\/][^\\/\r\n]+\s*$/m.exec(readFileSync(git, 'utf8'))
+      return main ? resolve(dir, main[1]) : dir
+    } catch {
+      /* no repository at this level */
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return path
+    try {
+      // A removed folder says nothing about the repository it was in.
+      if (dir === path && !statSync(dir).isDirectory()) return path
+    } catch {
+      return path
+    }
+    dir = parent
+  }
+}
+
 export function projectMemoryDir(path: string): string {
-  return join(PROJECTS_DIR, projectFolderName(path), 'memory')
+  return join(PROJECTS_DIR, projectFolderName(memoryRoot(path)), 'memory')
 }
 
 /** Memory files in the project's own memory folder, not counting the MEMORY.md index. */
@@ -112,19 +145,23 @@ const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g
 
 /** Reads a file line by line from `start`, calling `onLine` with each complete line's bytes. Returns the offset after the last complete line. */
 export async function readLines(file: string, start: number, onLine: (line: Buffer) => void): Promise<number> {
-  let carry: Buffer | null = null
+  // Chunks of a line still waiting for its newline. A line with a pasted image spans many chunks; joining them
+  // once at the newline keeps that linear.
+  let carry: Buffer[] = []
   let offset = start
   const stream = createReadStream(file, { start, highWaterMark: 1 << 20 })
   for await (const chunk of stream as AsyncIterable<Buffer>) {
-    const buf: Buffer = carry ? Buffer.concat([carry, chunk]) : chunk
     let pos = 0
     let nl: number
-    while ((nl = buf.indexOf(NL, pos)) !== -1) {
-      if (nl > pos) onLine(buf.subarray(pos, nl))
-      offset += nl + 1 - pos
+    while ((nl = chunk.indexOf(NL, pos)) !== -1) {
+      const tail = chunk.subarray(pos, nl)
+      const line = carry.length ? Buffer.concat([...carry, tail]) : tail
+      carry = []
+      if (line.length) onLine(line)
+      offset += line.length + 1
       pos = nl + 1
     }
-    carry = pos < buf.length ? Buffer.from(buf.subarray(pos)) : null
+    if (pos < chunk.length) carry.push(chunk.subarray(pos))
   }
   return offset
 }
@@ -461,7 +498,8 @@ export class SessionIndex {
       let entries: string[]
       try {
         entries = (await fs.readdir(dirPath, { withFileTypes: true }))
-          .filter((e) => e.isFile() && e.name.endsWith('.jsonl'))
+          // Session files only; a name with dots or spaces could resolve to another folder when paths are built from it.
+          .filter((e) => e.isFile() && /^[\w-]+\.jsonl$/.test(e.name))
           .map((e) => e.name)
       } catch {
         continue
@@ -562,6 +600,9 @@ export function findSession(
 }
 
 const B_TOOL_USE_ID = Buffer.from('"tool_use_id":"')
+const B_FILE_PATH = Buffer.from('"file_path":"')
+/** Cap on SessionDetail.files */
+const MAX_SESSION_FILES = 2000
 const B_END_TURN = Buffer.from('"stop_reason":"end_turn"')
 const B_HANDBACK = Buffer.from('"name":"SubagentHandback"')
 // Tool calls shown in the conversation. `Task` is the Agent tool's older name; the closing quote keeps
@@ -677,9 +718,11 @@ async function readTurns(
   file: string,
   ctx: SessionContext,
   sidechain: boolean,
-): Promise<{ turns: Turn[]; firstTime: number; lastTime: number } | null> {
+): Promise<{ turns: Turn[]; firstTime: number; lastTime: number; files: string[] } | null> {
   const turns: Turn[] = []
   const seenText = new Set<string>()
+  /** Files named in tool calls (Read, Edit, Write …) */
+  const files = new Set<string>()
   let firstTime = 0
   let lastTime = 0
   /** Text of the open assistant turn, split into segments wherever a tool call happened */
@@ -748,6 +791,8 @@ async function readTurns(
       // in-progress commentary from the final answer, and when it is shown: Markdown edits, MCP calls, subagents.
       if (!isUser && !isCommand && !line.includes(B_TEXT_BLOCK)) {
         if (!line.includes(B_TOOL_USE)) return
+        const touched = files.size < MAX_SESSION_FILES ? readJsonString(line, B_FILE_PATH) : undefined
+        if (touched) files.add(touched)
         if (!B_EDIT_TOOLS.some((n) => line.includes(n)) && !B_ACTIVITY_TOOLS.some((n) => line.includes(n))) {
           if (segments) toolSinceText = true
           return
@@ -877,7 +922,7 @@ async function readTurns(
     const finished = (background: boolean) => (background ? notifiedTools : resolvedTools).has(toolId)
     turn.agents.push(await agentRun(ctx, toolId, input, finished))
   }
-  return { turns, firstTime, lastTime }
+  return { turns, firstTime, lastTime, files: [...files] }
 }
 
 function metaByAgentId(ctx: SessionContext, agentId: string): AgentMeta | undefined {

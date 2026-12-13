@@ -1,13 +1,16 @@
-import { existsSync, promises as fs, readdirSync, readFileSync, statSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { createReadStream, existsSync, promises as fs, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { createZstdDecompress } from 'node:zlib'
 import type { AgentDetail, AgentRun, ImageData, McpUse, ProjectSummary, SessionDetail, SessionSummary, SessionVersion, Turn } from '../shared/types'
 import { projectKeyOf, readLines, TEMP_PATTERNS } from './sessions'
 
 export const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex')
 /** Codex Desktop's own state: projects, thread assignments and per-thread UI entries keyed by thread id */
 export const CODEX_GLOBAL_STATE = join(CODEX_HOME, '.codex-global-state.json')
+export const CODEX_GLOBAL_STATE_DB = join(CODEX_HOME, '.codex-global-state.sqlite')
 
 const KEY_PREFIX = 'codex:'
 export const isCodexKey = (key: string): boolean => key.startsWith(KEY_PREFIX)
@@ -43,7 +46,34 @@ export function codexRequest(text: string): string {
   return text.trimStart().startsWith('# Files mentioned by the user') && marker ? text.slice(marker.index + marker[0].length).trim() : text
 }
 
-/** Codex Desktop installs its CLI under %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\; old hash folders may be empty. */
+let packagedCli: Promise<string | null> | null = null
+
+/**
+ * The CLI inside the installed Desktop package (`<package>\app\resources\codex.exe`), which matches the schema of
+ * the databases Desktop writes. The package folder cannot be listed, so Windows is asked where it is.
+ */
+function packagedCodexCli(): Promise<string | null> {
+  packagedCli ??= new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', '(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version | Select-Object -Last 1).InstallLocation'],
+      { windowsHide: true, timeout: 30_000 },
+      (error, stdout) => {
+        const dir = error ? '' : String(stdout).trim()
+        const cli = dir && isAbsolute(dir) ? join(dir, 'app', 'resources', 'codex.exe') : ''
+        resolve(cli && existsSync(cli) ? cli : null)
+      },
+    )
+  })
+  return packagedCli
+}
+
+/** The CLI to run `app-server` with: Desktop's own, else the copy under %LOCALAPPDATA%, else `codex` on PATH. */
+export async function codexCli(): Promise<string> {
+  return (await packagedCodexCli()) ?? codexExecutable()
+}
+
+/** Older Desktop versions installed a CLI under %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\; old hash folders may be empty. */
 export function codexExecutable(): string {
   const bin = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'OpenAI', 'Codex', 'bin')
   try {
@@ -78,9 +108,78 @@ interface GlobalState {
   'electron-persisted-atom-state'?: Record<string, unknown>
 }
 
-export async function readGlobalState(strict = false): Promise<GlobalState> {
+const OWNER_VALUE = /^electron-owner-value:(.+):[0-9a-f]{64}$/
+const OWNER_ATOMS = /^electron-owner-atoms:[0-9a-f]{64}$/
+const ATOMS = 'electron-persisted-atom-state'
+
+/**
+ * Desktop keeps some of its state per signed-in owner: `electron-owner-value:<name>:<owner hash>` holds what older
+ * versions kept as `<name>`, and `electron-owner-atoms:<owner hash>` holds atoms next to the shared
+ * `electron-persisted-atom-state`. Returns the state with every owner's entries merged into the plain names, so
+ * readers see one layout; the owner-scoped keys stay as they are.
+ */
+export function mergeOwnerState(raw: Record<string, unknown>): GlobalState {
+  const out: Record<string, unknown> = { ...raw }
+  const merge = (name: string, value: unknown): void => {
+    const prev = out[name]
+    if (Array.isArray(value)) out[name] = [...new Set([...(Array.isArray(prev) ? prev : []), ...value])]
+    else if (value && typeof value === 'object') out[name] = { ...(prev && typeof prev === 'object' && !Array.isArray(prev) ? prev : {}), ...value }
+    else if (prev === undefined) out[name] = value
+  }
+  for (const [k, v] of Object.entries(raw)) {
+    if (OWNER_ATOMS.test(k)) merge(ATOMS, v)
+    else {
+      const m = OWNER_VALUE.exec(k)
+      if (m) merge(m[1], v)
+    }
+  }
+  return out as GlobalState
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+/**
+ * Codex Desktop stores its global state in `.codex-global-state.sqlite` (`global` rows hold top-level keys with `{}`
+ * placeholders for the atom maps, `atom` holds `electron-persisted-atom-state`, and `electron-owner-atoms:<owner hash>`
+ * holds per-owner atoms). Returns `null` when the database is absent so installations with `.codex-global-state.json`
+ * alone still work.
+ */
+function readGlobalStateSqlite(strict = false): Record<string, unknown> | null {
+  if (!existsSync(CODEX_GLOBAL_STATE_DB)) return null
+  let db: DatabaseSync | null = null
   try {
-    return JSON.parse(await fs.readFile(CODEX_GLOBAL_STATE, 'utf8')) as GlobalState
+    db = new DatabaseSync(CODEX_GLOBAL_STATE_DB, { readOnly: true })
+    const raw: Record<string, unknown> = {}
+    const rows = db.prepare('SELECT scope, key, value FROM settings').all() as { scope: string; key: string; value: string }[]
+    for (const { scope, key, value } of rows) {
+      const parsed: unknown = JSON.parse(value)
+      if (scope === 'global') {
+        if ((key === ATOMS || OWNER_ATOMS.test(key)) && isPlainObject(raw[key]) && isPlainObject(parsed)) {
+          raw[key] = { ...parsed, ...raw[key] }
+        } else {
+          raw[key] = parsed
+        }
+      } else {
+        const bucket = scope === 'atom' ? ATOMS : scope
+        raw[bucket] = { ...(isPlainObject(raw[bucket]) ? raw[bucket] : {}), [key]: parsed }
+      }
+    }
+    return raw
+  } catch (e) {
+    if (strict) throw e
+    return {}
+  } finally {
+    db?.close()
+  }
+}
+
+export async function readGlobalState(strict = false): Promise<GlobalState> {
+  const sqlite = readGlobalStateSqlite(strict)
+  if (sqlite !== null) return mergeOwnerState(sqlite)
+  try {
+    return mergeOwnerState(JSON.parse(await fs.readFile(CODEX_GLOBAL_STATE, 'utf8')))
   } catch (e) {
     if (strict && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
     return {}
@@ -159,12 +258,152 @@ export function codexDescendants(ids: string[]): CodexThread[] {
   }
 }
 
+/** Ids of every indexed thread; null when the index cannot be read. */
+export function codexIndexedIds(): Set<string> | null {
+  const db = openDb()
+  if (!db) return null
+  try {
+    return new Set((db.prepare('SELECT id FROM threads').all() as { id: string }[]).map((r) => r.id))
+  } catch {
+    return null
+  } finally {
+    db.close()
+  }
+}
+
 export function codexThread(id: string): CodexThread | null {
   const db = openDb()
   if (!db) return null
   try {
     const r = db.prepare(`SELECT ${THREAD_COLUMNS} FROM threads WHERE id = ?`).get(id) as ThreadRow | undefined
     return r ? rowToThread(r) : null
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * The id a rollout file's rows are projected under: the second id in `rollout-<time>-<thread>_<history>.jsonl`,
+ * else the thread id.
+ */
+function historyIdOf(threadId: string, rolloutPath: string): string {
+  const m = ROLLOUT_FILE.exec(basename(plainPath(rolloutPath)))
+  return m && m[1] === threadId && m[2] ? m[2] : threadId
+}
+
+interface RolloutMeta {
+  /** History this file continues: the id its rows are projected under, and the first ordinal that is not part of it */
+  base: { id: string; end: number } | null
+  /** Thread a review thread was started for */
+  parent: string | null
+}
+
+/** `session_meta` of rollout files; their first line does not change once written. */
+const rolloutMetas = new Map<string, RolloutMeta>()
+
+/**
+ * Where a rollout file continues from. Editing a prompt, rolling back or resuming starts a new rollout file whose
+ * first line (`session_meta`) names the history it branches off: `history_base.thread_id` is the id that history
+ * is projected under, and only its rows before `end_ordinal_exclusive` belong to this branch. Older files are
+ * zstd-compressed; only the first line is decompressed.
+ */
+async function historyBase(path: string): Promise<{ id: string; end: number } | null> {
+  return (await rolloutMeta(path)).base
+}
+
+async function rolloutMeta(path: string): Promise<RolloutMeta> {
+  const cached = rolloutMetas.get(path)
+  if (cached !== undefined) return cached
+  const line = await new Promise<string | null>((resolve) => {
+    const file = createReadStream(path)
+    const stream = path.endsWith('.zst') ? file.pipe(createZstdDecompress()) : file
+    const chunks: Buffer[] = []
+    let size = 0
+    const finish = (value: string | null): void => {
+      file.destroy()
+      if (stream !== file) stream.destroy()
+      resolve(value)
+    }
+    stream.on('data', (chunk: Buffer) => {
+      const nl = chunk.indexOf(0x0a)
+      chunks.push(nl < 0 ? chunk : chunk.subarray(0, nl))
+      size += chunk.length
+      if (nl >= 0) finish(Buffer.concat(chunks).toString('utf8'))
+      else if (size > 16 * 1024 * 1024) finish(null)
+    })
+    stream.on('end', () => finish(Buffer.concat(chunks).toString('utf8')))
+    stream.on('error', () => finish(null))
+    file.on('error', () => finish(null))
+  })
+  const meta: RolloutMeta = { base: null, parent: null }
+  try {
+    const payload = (
+      JSON.parse(line ?? '') as { payload?: { parent_thread_id?: unknown; history_base?: { thread_id?: unknown; end_ordinal_exclusive?: unknown } } }
+    ).payload
+    const b = payload?.history_base
+    if (b && typeof b.thread_id === 'string' && typeof b.end_ordinal_exclusive === 'number') meta.base = { id: b.thread_id, end: b.end_ordinal_exclusive }
+    if (typeof payload?.parent_thread_id === 'string') meta.parent = payload.parent_thread_id
+  } catch {
+    /* unreadable first line: treated as the start of the history */
+  }
+  if (line !== null) rolloutMetas.set(path, meta)
+  return meta
+}
+
+/**
+ * A thread's rollout file as it is on disk now. Codex compresses older files, which adds `.zst` to the path the
+ * index recorded.
+ */
+async function rolloutFileOf(thread: Pick<CodexThread, 'id' | 'rolloutPath'>, files: RolloutFile[]): Promise<string | null> {
+  const recorded = thread.rolloutPath ? plainPath(thread.rolloutPath) : ''
+  if (recorded && existsSync(recorded)) return recorded
+  if (recorded && existsSync(recorded + '.zst')) return recorded + '.zst'
+  const history = recorded ? historyIdOf(thread.id, recorded) : thread.id
+  return files.find((f) => f.id === thread.id && (f.other ?? f.id) === history)?.path ?? null
+}
+
+/**
+ * Projection ids and ordinal bounds that make up a thread's current history, oldest first. The thread's rollout
+ * path names the newest branch; each branch's `history_base` leads to the one before, which belongs to another
+ * thread when this one is a fork. A branch without `history_base` holds the whole history. A branch whose file is
+ * gone still contributes its projected rows, but the chain ends there.
+ */
+async function historySegments(thread: Pick<CodexThread, 'id' | 'rolloutPath'>): Promise<{ id: string; before: number }[]> {
+  const segments: { id: string; before: number }[] = []
+  let id = thread.rolloutPath ? historyIdOf(thread.id, thread.rolloutPath) : thread.id
+  let path: string | null = thread.rolloutPath ? plainPath(thread.rolloutPath) : null
+  let before = Number.MAX_SAFE_INTEGER
+  let files: RolloutFile[] | null = null
+  // A history id is unique across threads; a fork's base is a history of the thread it was forked from.
+  const fileOf = async (historyId: string): Promise<string | null> => {
+    files ??= await codexRolloutFiles()
+    const named = (f: RolloutFile) => (f.other ?? f.id) === historyId
+    return (files.find((f) => f.id === thread.id && named(f)) ?? files.find(named))?.path ?? null
+  }
+  const seen = new Set<string>()
+  while (!seen.has(id)) {
+    seen.add(id)
+    segments.unshift({ id, before })
+    if (!path || !existsSync(path)) path = await fileOf(id)
+    const base = path ? await historyBase(path) : null
+    if (!base) break
+    before = Math.min(before, base.end)
+    id = base.id
+    path = await fileOf(id)
+  }
+  return segments
+}
+
+/** A thread's history rows in order, across the rollout branches that make up its current history. */
+async function historyRows<T>(thread: Pick<CodexThread, 'id' | 'rolloutPath'>, columns: string, where = ''): Promise<T[] | null> {
+  const segments = await historySegments(thread)
+  const db = openDb('thread_history')
+  if (!db) return null
+  try {
+    const query = db.prepare(`SELECT ${columns} FROM thread_items WHERE thread_id = ? AND rollout_ordinal < ? ${where} ORDER BY rollout_ordinal`)
+    return segments.flatMap((s) => query.all(s.id, s.before) as unknown as T[])
+  } catch {
+    return null
   } finally {
     db.close()
   }
@@ -177,9 +416,25 @@ function within(path: string, root: string): boolean {
   return p === r || p.startsWith(r + '\\')
 }
 
+function deepestProjectForCwd<T extends { rootPaths?: string[] }>(projects: T[], cwd: string): T | undefined {
+  let best: T | undefined
+  let bestLen = -1
+  for (const p of projects) {
+    for (const r of p.rootPaths ?? []) {
+      if (!within(cwd, r)) continue
+      const len = projectKeyOf(win32.normalize(plainPath(r))).length
+      if (len > bestLen) {
+        bestLen = len
+        best = p
+      }
+    }
+  }
+  return best
+}
+
 /**
- * Threads grouped like Codex Desktop's sidebar: by the Desktop project they are assigned to (or whose root holds
- * their working directory), projectless threads together, anything else (CLI runs) by working directory.
+ * Threads grouped like Codex Desktop's sidebar: by explicit Desktop assignment, then explicit projectless
+ * membership, then the deepest configured project root holding their working directory, else by working directory.
  */
 export async function scanCodex(): Promise<ProjectSummary[]> {
   const db = openDb()
@@ -201,13 +456,14 @@ export async function scanCodex(): Promise<ProjectSummary[]> {
   const groups = new Map<string, { path: string; name: string; projectless?: boolean; sessions: SessionSummary[] }>()
   for (const t of threads) {
     const assigned = projects.find((p) => p.id === assignments[t.id]?.projectId)
-    const project = assigned ?? projects.find((p) => p.rootPaths!.some((r) => within(t.cwd, r)))
+    const isProjectless = !assigned && projectless.has(t.id)
+    const project = assigned ?? (isProjectless ? undefined : deepestProjectForCwd(projects, t.cwd))
     let key: string
     let group: { path: string; name: string; projectless?: boolean }
     if (project) {
       key = KEY_PREFIX + 'project:' + project.id
       group = { path: project.rootPaths![0], name: project.name || basename(project.rootPaths![0]) }
-    } else if (projectless.has(t.id)) {
+    } else if (isProjectless) {
       key = PROJECTLESS_KEY
       group = { path: '', name: '', projectless: true }
     } else {
@@ -308,10 +564,10 @@ function codexAgentRuns(parentId: string): Map<string, AgentRun> {
   try {
     const children = state
       .prepare(
-        `SELECT t.id, t.source, t.model FROM thread_spawn_edges e JOIN threads t ON t.id = e.child_thread_id
+        `SELECT t.id, t.source, t.model, t.rollout_path FROM thread_spawn_edges e JOIN threads t ON t.id = e.child_thread_id
          WHERE e.parent_thread_id = ?`,
       )
-      .all(parentId) as { id: string; source: string; model: string | null }[]
+      .all(parentId) as { id: string; source: string; model: string | null; rollout_path: string | null }[]
     const lastTurn = history?.prepare('SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1')
     const toolCalls = history?.prepare(
       `SELECT COUNT(*) AS n FROM thread_items WHERE thread_id = ? AND item_type IN (${[...TOOL_ITEMS].map(() => '?').join(', ')})`,
@@ -323,7 +579,7 @@ function codexAgentRuns(parentId: string): Map<string, AgentRun> {
       } catch {
         /* not JSON */
       }
-      const last = lastTurn?.get(c.id) as { status: string } | undefined
+      const last = lastTurn?.get(historyIdOf(c.id, c.rollout_path ?? '')) as { status: string } | undefined
       const calls = toolCalls?.get(c.id, ...TOOL_ITEMS) as { n: number } | undefined
       out.set(c.id, {
         id: c.id,
@@ -348,24 +604,19 @@ function codexAgentRuns(parentId: string): Map<string, AgentRun> {
  * and per turn the `final_answer` message with the `commentary` messages before it as steps. A turn that starts
  * without a prompt (a subagent reporting back, a queued follow-up) gets a `resume` marker.
  */
-function readCodexTurns(
-  threadId: string,
+async function readCodexTurns(
+  thread: CodexThread,
   images = true,
   agents?: Map<string, AgentRun>,
-): { turns: Turn[]; firstTime: number; lastTime: number } | null {
-  const db = openDb('thread_history')
-  if (!db) return null
-  let rows: ItemRow[]
-  try {
-    rows = db
-      .prepare('SELECT turn_id, item_type, item_json, created_at_ms FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal')
-      .all(threadId) as unknown as ItemRow[]
-  } catch {
-    return null
-  } finally {
-    db.close()
-  }
-  agents ??= codexAgentRuns(threadId)
+): Promise<{ turns: Turn[]; firstTime: number; lastTime: number } | null> {
+  // Only the rows the viewer uses: command output and reasoning rows make up most of a thread's bytes.
+  const rows = await historyRows<ItemRow>(
+    thread,
+    'turn_id, item_type, item_json, created_at_ms',
+    "AND item_type IN ('userMessage', 'agentMessage', 'mcpToolCall', 'subAgentActivity', 'contextCompaction')",
+  )
+  if (!rows) return null
+  agents ??= codexAgentRuns(thread.id)
   const turns: Turn[] = []
   let firstTime = 0
   let lastTime = 0
@@ -456,9 +707,9 @@ function readCodexTurns(
   return { turns, firstTime, lastTime }
 }
 
-export function loadCodexSession(project: ProjectSummary, family: SessionSummary): SessionDetail | null {
+export async function loadCodexSession(project: ProjectSummary, family: SessionSummary): Promise<SessionDetail | null> {
   const t = codexThread(family.id)
-  const read = t ? readCodexTurns(t.id) : null
+  const read = t ? await readCodexTurns(t) : null
   if (!t || !read) return null
   return {
     source: 'codex',
@@ -474,7 +725,7 @@ export function loadCodexSession(project: ProjectSummary, family: SessionSummary
 }
 
 /** A subagent thread anywhere below thread `rootId`; its card comes from the thread that started it. */
-export function loadCodexAgent(rootId: string, agentId: string): AgentDetail | null {
+export async function loadCodexAgent(rootId: string, agentId: string): Promise<AgentDetail | null> {
   const db = openDb()
   let parent: string | undefined
   try {
@@ -487,39 +738,68 @@ export function loadCodexAgent(rootId: string, agentId: string): AgentDetail | n
     db?.close()
   }
   const run = parent ? codexAgentRuns(parent).get(agentId) : undefined
-  const read = run ? readCodexTurns(agentId) : null
+  const agent = run ? codexThread(agentId) : null
+  const read = agent ? await readCodexTurns(agent) : null
   return run && read ? { run, turns: read.turns } : null
 }
 
 /**
- * Newest history row per thread. Search keys its cached text on this rather than on the rollout file, because
- * the text comes from the history projection, which can lag behind the rollout.
+ * Newest history row per thread, from the branch its rollout path names. Search keys its cached text on this
+ * rather than on the rollout file, because the text comes from the history projection, which can lag behind the
+ * rollout.
  */
 export function codexHistoryMarks(): Map<string, number> {
   const out = new Map<string, number>()
+  const state = openDb()
   const db = openDb('thread_history')
-  if (!db) return out
   try {
+    if (!state || !db) return out
+    const marks = new Map<string, number>()
     for (const r of db.prepare('SELECT thread_id, MAX(rollout_ordinal) AS n FROM thread_items GROUP BY thread_id').all() as {
       thread_id: string
       n: number
     }[]) {
-      out.set(r.thread_id, r.n)
+      marks.set(r.thread_id, r.n)
+    }
+    for (const t of state.prepare('SELECT id, rollout_path FROM threads').all() as { id: string; rollout_path: string | null }[]) {
+      const mark = marks.get(historyIdOf(t.id, t.rollout_path ?? '')) ?? marks.get(t.id)
+      if (mark !== undefined) out.set(t.id, mark)
     }
   } catch {
     /* schema changed */
   } finally {
-    db.close()
+    state?.close()
+    db?.close()
   }
   return out
 }
 
-/** Prompts and answer text of a thread, the same text the viewer shows, for content search. */
-export function codexSearchText(threadId: string): string[] {
+/**
+ * Prompts and answer text of a thread, the same text the viewer shows (see readCodexTurns), for content search.
+ * Only message rows are read: tool output rows make up most of the bytes, and parsing them all blocked the main
+ * process for seconds.
+ */
+export async function codexSearchText(threadId: string): Promise<string[]> {
+  const thread = codexThread(threadId)
+  if (!thread) return []
+  const rows = await historyRows<Pick<ItemRow, 'item_type' | 'item_json'>>(
+    thread,
+    'item_type, item_json',
+    "AND item_type IN ('userMessage', 'agentMessage')",
+  )
   const out: string[] = []
-  for (const t of readCodexTurns(threadId, false, new Map())?.turns ?? []) {
-    if (t.kind === 'user' && t.text) out.push(t.text)
-    else if (t.kind === 'assistant') out.push(...t.steps, ...(t.text ? [t.text] : []))
+  for (const row of rows ?? []) {
+    let item: CodexItem
+    try {
+      item = JSON.parse(row.item_json) as CodexItem
+    } catch {
+      continue
+    }
+    const text =
+      row.item_type === 'userMessage'
+        ? codexRequest((item.content ?? []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n')).trim()
+        : (item.text?.trim() ?? '')
+    if (text) out.push(text)
   }
   return out
 }
@@ -529,36 +809,92 @@ export function codexSearchText(threadId: string): string[] {
  * mention one. Desktop's own markers for threads it deleted stay. Desktop keeps per-thread entries (descriptions, workspace hints, output folders, sidebar order)
  * and does not prune them for threads deleted elsewhere.
  */
-export function forgetThreads(value: unknown, ids: string[]): { value: unknown; removed: number } {
+export function forgetThreads(value: unknown, ids: string[], name = ''): { value: unknown; removed: number } {
   let removed = 0
-  const mentions = (s: string) => ids.some((id) => s.includes(id))
-  const walk = (v: unknown): unknown => {
+  const names = (s: string) => namesThread(s, ids)
+  const walk = (v: unknown, key: string): unknown => {
     if (Array.isArray(v)) {
       const kept = v.filter((x) => {
         // An object item goes when one of its own string fields names the thread; deeper mentions are pruned inside it.
         const hit =
           typeof x === 'string'
-            ? mentions(x)
-            : !!x && typeof x === 'object' && !Array.isArray(x) && Object.values(x).some((f) => typeof f === 'string' && mentions(f))
+            ? names(x)
+            : !!x && typeof x === 'object' && !Array.isArray(x) && Object.values(x).some((f) => typeof f === 'string' && names(f))
         if (hit) removed++
         return !hit
       })
-      return kept.map(walk)
+      return kept.map((x) => walk(x, key))
     }
     if (v && typeof v === 'object') {
       const out: Record<string, unknown> = {}
-      for (const [k, x] of Object.entries(v)) {
-        if (mentions(k) && !k.startsWith(DELETED_MARKER)) {
+      const entries = Object.entries(v)
+      // A binding table maps other ids to threads (client id → thread id) and is pruned by value. Anywhere else a
+      // string value naming the thread stays: it may be a field of a record, or text the user wrote.
+      const bindings = BINDING_TABLES.has(key)
+      for (const [k, x] of entries) {
+        if ((names(k) && !k.startsWith(DELETED_MARKER)) || (bindings && typeof x === 'string' && names(x))) {
           removed++
           continue
         }
-        out[k] = walk(x)
+        out[k] = walk(x, k)
       }
       return out
     }
     return v
   }
-  return { value: walk(value), removed }
+  return { value: walk(value, name), removed }
+}
+
+/** Desktop state entries whose values, not keys, are thread ids */
+const BINDING_TABLES = new Set(['client-thread-bindings-v1'])
+
+/**
+ * Whether a string identifies one of the threads: the id itself, or a short key built around it
+ * (`thread-state:<id>`). Free text that happens to quote an id (a prompt, a draft) does not.
+ */
+function namesThread(s: string, ids: string[]): boolean {
+  return s.length <= 160 && !/\s/.test(s) && ids.some((id) => s.includes(id))
+}
+
+export interface SqliteStatePrunePlan {
+  deletes: [scope: string, key: string][]
+  updates: [value: string, scope: string, key: string][]
+}
+
+/** Computes row deletions and JSON updates for `.codex-global-state.sqlite` using the same rules as `forgetThreads`. */
+export function planSqliteStatePrune(path: string, ids: string[]): SqliteStatePrunePlan {
+  const mentions = (s: string) => namesThread(s, ids)
+  const deletes: SqliteStatePrunePlan['deletes'] = []
+  const updates: SqliteStatePrunePlan['updates'] = []
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT scope, key, value FROM settings').all() as { scope: string; key: string; value: string }[]
+    for (const { scope, key, value } of rows) {
+      if (mentions(key) && !key.startsWith(DELETED_MARKER)) {
+        deletes.push([scope, key])
+        continue
+      }
+      const { value: next, removed } = forgetThreads(JSON.parse(value), ids, key)
+      if (removed) updates.push([JSON.stringify(next), scope, key])
+    }
+  } finally {
+    db.close()
+  }
+  return { deletes, updates }
+}
+
+export function applySqliteStatePrune(path: string, plan: SqliteStatePrunePlan): void {
+  const db = new DatabaseSync(path)
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    const del = db.prepare('DELETE FROM settings WHERE scope = ? AND key = ?')
+    const upd = db.prepare('UPDATE settings SET value = ? WHERE scope = ? AND key = ?')
+    for (const [scope, key] of plan.deletes) del.run(scope, key)
+    for (const [value, scope, key] of plan.updates) upd.run(value, scope, key)
+    db.exec('COMMIT')
+  } finally {
+    db.close()
+  }
 }
 
 /**
@@ -618,9 +954,15 @@ function remoteThreadIds(state: GlobalState): Set<string> {
   for (const [id, assignment] of Object.entries(state['thread-project-assignments'] ?? {})) {
     if (assignment.projectKind && assignment.projectKind !== 'local') remote.add(id)
   }
-  for (const [key, value] of Object.entries(state['electron-persisted-atom-state'] ?? {})) {
-    if (/^(aeon-|cloud-aeon|orbit-)/.test(key)) {
-      for (const id of (key + JSON.stringify(value)).match(THREAD_ID) ?? []) remote.add(id)
+  // Each signed-in owner keeps its own atoms; the merged view holds only one owner's value per atom name.
+  const atomMaps = Object.entries(state as Record<string, unknown>)
+    .filter(([k, v]) => (k === ATOMS || OWNER_ATOMS.test(k)) && isPlainObject(v))
+    .map(([, v]) => v as Record<string, unknown>)
+  for (const atoms of atomMaps) {
+    for (const [key, value] of Object.entries(atoms)) {
+      if (/^(aeon-|cloud-aeon|orbit-)/.test(key)) {
+        for (const id of (key + JSON.stringify(value)).match(THREAD_ID) ?? []) remote.add(id)
+      }
     }
   }
   return remote
@@ -635,10 +977,15 @@ const ROLLOUT_FILE = /^rollout-.*?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 export interface CodexResidue {
   /** Rollout files without an index row; Codex's thread/delete still finds them by id */
   rollouts: { id: string; path: string }[]
+  /** Indexed review threads whose reviewed thread is gone */
+  reviews: { id: string; path: string }[]
   /** Deleted threads still named in Desktop's state file or the name index */
   stateIds: string[]
-  /** Output folders of deleted projectless threads, and generated images of deleted threads */
-  folders: { path: string; kind: 'output' | 'artifacts' }[]
+  /**
+   * Working folders of deleted projectless threads, and generated images of deleted threads. `unverified`: a
+   * folder shaped like a projectless working folder that no state entry ever tied to a thread
+   */
+  folders: { path: string; kind: 'output' | 'artifacts' | 'unverified'; ids?: string[] }[]
 }
 
 /** A rollout file, the thread it belongs to, and the second id some file names carry */
@@ -682,22 +1029,36 @@ export async function codexRolloutFiles(): Promise<RolloutFile[]> {
  */
 export async function scanCodexResidue(): Promise<CodexResidue> {
   const db = openDb()
-  if (!db) return { rollouts: [], stateIds: [], folders: [] }
+  if (!db) return { rollouts: [], reviews: [], stateIds: [], folders: [] }
   let live: Set<string>
+  let edges: { parent_thread_id: string; child_thread_id: string }[] = []
   try {
     live = new Set((db.prepare('SELECT id FROM threads').all() as { id: string }[]).map((r) => r.id))
+    try {
+      edges = db.prepare('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges').all() as typeof edges
+    } catch {
+      /* no subagent table */
+    }
   } finally {
     db.close()
   }
   const files = await codexRolloutFiles()
-  const protectedIds = new Set(files.filter((f) => f.other && live.has(f.other)).map((f) => f.id))
+  // Kept whole: a thread whose file carries the id of an indexed thread, and one that indexed subagent threads
+  // still hang from (thread/delete removes a thread's subagents with it).
+  const protectedIds = new Set([
+    ...files.filter((f) => f.other && live.has(f.other)).map((f) => f.id),
+    ...edges.filter((e) => live.has(e.child_thread_id)).map((e) => e.parent_thread_id),
+  ])
 
   const state = (await readGlobalState(true)) as Record<string, unknown>
   const states = [state]
-  try {
-    states.push(JSON.parse(await fs.readFile(CODEX_GLOBAL_STATE + '.bak', 'utf8')) as Record<string, unknown>)
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  const legacyFiles = existsSync(CODEX_GLOBAL_STATE_DB) ? [CODEX_GLOBAL_STATE, CODEX_GLOBAL_STATE + '.bak'] : [CODEX_GLOBAL_STATE + '.bak']
+  for (const file of legacyFiles) {
+    try {
+      states.push(mergeOwnerState(JSON.parse(await fs.readFile(file, 'utf8'))) as Record<string, unknown>)
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+    }
   }
   const remote = new Set(states.flatMap((s) => [...remoteThreadIds(s as GlobalState)]))
   const rollouts = files.filter((f) => !live.has(f.id) && !protectedIds.has(f.id) && !remote.has(f.id))
@@ -737,7 +1098,18 @@ export async function scanCodexResidue(): Promise<CodexResidue> {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
   const isThreadId = (id: string) => new RegExp(`^${THREAD_ID.source}$`).test(id)
-  const stateIds = [...named].filter((id) => isThreadId(id) && !live.has(id) && !remote.has(id) && (deleted.has(id) || local.has(id)))
+  const stateIds = [...named].filter(
+    (id) => isThreadId(id) && !live.has(id) && !remote.has(id) && !protectedIds.has(id) && (deleted.has(id) || local.has(id)),
+  )
+  // Review threads Codex starts beside a thread are indexed without a subagent edge, and stay when the thread
+  // they reviewed is deleted.
+  const reviews: CodexResidue['reviews'] = []
+  const spared = (id: string) => remote.has(id) || protectedIds.has(id)
+  for (const review of await reviewThreads(files)) {
+    if (!live.has(review.parent) && isThreadId(review.parent) && !spared(review.parent) && !spared(review.id)) {
+      reviews.push({ id: review.id, path: review.path })
+    }
+  }
 
   const folders: CodexResidue['folders'] = []
   const workspaces = await projectlessWorkspaces(state as GlobalState)
@@ -745,17 +1117,101 @@ export async function scanCodexResidue(): Promise<CodexResidue> {
     ...Object.values((s as GlobalState)['local-projects'] ?? {}).flatMap((p) => p.rootPaths ?? []),
     ...Object.entries((s as GlobalState)['thread-projectless-output-directories'] ?? {}).filter(([id]) => remote.has(id)).map(([, out]) => dirname(plainPath(out))),
   ])
+  const recorded = states.flatMap((s) => Object.entries((s as GlobalState)['thread-projectless-output-directories'] ?? {})).map(([id, out]) => ({ id, dir: dirname(plainPath(out)) }))
   for (const dir of workspaces.all) {
-    if (!workspaces.used(dir) && !protectedDirs.some((p) => within(p, dir) || within(dir, p))) folders.push({ path: dir, kind: 'output' })
+    if (workspaces.used(dir) || protectedDirs.some((p) => within(p, dir) || within(dir, p))) continue
+    // The threads Desktop recorded this folder for; a folder goes only when none of them is kept.
+    const ids = [...new Set(recorded.filter((r) => within(r.dir, dir) && within(dir, r.dir)).map((r) => r.id))]
+    if (ids.some((id) => protectedIds.has(id))) continue
+    folders.push({ path: dir, kind: ids.length ? 'output' : 'unverified', ids })
   }
   try {
+    // Local thread ids only: conversations kept in the cloud use another id form and are not in the local index.
     for (const name of await fs.readdir(join(CODEX_HOME, 'generated_images'))) {
-      if (!live.has(name) && !remote.has(name) && /^[0-9a-f-]{36}$/.test(name)) folders.push({ path: join(CODEX_HOME, 'generated_images', name), kind: 'artifacts' })
+      if (isThreadId(name) && !live.has(name) && !remote.has(name) && !protectedIds.has(name)) {
+        folders.push({ path: join(CODEX_HOME, 'generated_images', name), kind: 'artifacts' })
+      }
     }
   } catch {
     /* no generated images */
   }
-  return { rollouts, stateIds, folders }
+  return { rollouts, reviews, stateIds, folders }
+}
+
+/**
+ * Review threads (`source` `{"subagent":{"other":"guardian"}}`) with the thread each was started for, which only
+ * the first line of its rollout file names. Threads whose file cannot be read are left out.
+ */
+async function reviewThreads(files?: RolloutFile[]): Promise<{ id: string; parent: string; path: string }[]> {
+  const db = openDb()
+  if (!db) return []
+  let rows: { id: string; rollout_path: string | null }[]
+  try {
+    rows = (db.prepare(`SELECT id, rollout_path, source FROM threads WHERE source LIKE '{%guardian%'`).all() as { id: string; rollout_path: string | null; source: string }[]).filter(
+      (r) => {
+        try {
+          return (JSON.parse(r.source) as { subagent?: { other?: unknown } }).subagent?.other === 'guardian'
+        } catch {
+          return false
+        }
+      },
+    )
+  } catch {
+    return []
+  } finally {
+    db.close()
+  }
+  if (!rows.length) return []
+  files ??= await codexRolloutFiles()
+  const out: { id: string; parent: string; path: string }[] = []
+  for (const r of rows) {
+    const path = await rolloutFileOf({ id: r.id, rolloutPath: r.rollout_path ?? '' }, files)
+    const parent = path ? (await rolloutMeta(path)).parent : null
+    if (path && parent) out.push({ id: r.id, parent, path })
+  }
+  return out
+}
+
+/** Review threads started for any of the given threads. */
+export async function codexReviewThreads(ids: string[]): Promise<CodexThread[]> {
+  const wanted = new Set(ids)
+  return (await reviewThreads())
+    .filter((r) => wanted.has(r.parent) && !wanted.has(r.id))
+    .map((r) => codexThread(r.id))
+    .filter((t): t is CodexThread => !!t)
+}
+
+/**
+ * The order to delete threads in: Codex refuses to delete a thread while a fork still builds on its history, so
+ * forks go before the thread they were forked from.
+ */
+export async function codexDeleteOrder(threads: CodexThread[]): Promise<string[]> {
+  const files = await codexRolloutFiles()
+  const owner = new Map(files.map((f) => [f.other ?? f.id, f.id]))
+  /** thread → threads whose history it continues */
+  const bases = new Map<string, Set<string>>()
+  for (const t of threads) {
+    const seen = new Set<string>()
+    let path = await rolloutFileOf(t, files)
+    while (path && !seen.has(path)) {
+      seen.add(path)
+      const base = (await rolloutMeta(path)).base
+      if (!base) break
+      const from = owner.get(base.id)
+      if (from && from !== t.id) bases.set(t.id, (bases.get(t.id) ?? new Set()).add(from))
+      path = files.find((f) => (f.other ?? f.id) === base.id)?.path ?? null
+    }
+  }
+  const pending = new Set(threads.map((t) => t.id))
+  const out: string[] = []
+  while (pending.size) {
+    // Next: a thread no pending thread is forked from. A cycle cannot happen; if the data says otherwise, take any.
+    const forkedFrom = new Set([...pending].flatMap((id) => [...(bases.get(id) ?? [])]))
+    const next = [...pending].find((id) => !forkedFrom.has(id)) ?? [...pending][0]
+    pending.delete(next)
+    out.push(next)
+  }
+  return out
 }
 
 /** Ids of indexed threads, subagents included, that work in or below a folder. */

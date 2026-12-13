@@ -37,3 +37,52 @@
 近期改动的残留、运行中的会话、无法确认归属的数据和损坏的记录不作空会话清理。Claude 残留中的孤立项目记忆默认不勾选；用户取消的类别继续保留。记忆删除备份和 Codex 缓存备份保存在程序自己的数据目录中。
 
 Codex 数据库保持只读；没有 rollout、无法交给 `thread/delete` 的孤立日志行不直接清理。Grok 普通会话的永久删除仍由官方 CLI 执行。
+
+## ChatGPT 侧栏缓存边界
+
+Codex Desktop 26.1023.6621.0 的 `~/.codex/sqlite/codex-dev.db` 中，`local_thread_catalog` 同时保存本机 Codex 和云端 ChatGPT 的侧栏索引；ChatGPT 条目使用独立的 `chatgpt:` host。
+
+安装包的侧栏合并逻辑会在云端列表未返回或尚有下一页时补入目录缓存；完整列表返回后排除缓存条目，这一步不删除持久化索引中的旧行。对该函数做隔离验证：请求前显示缓存条目，完整列表返回后只显示返回的条目，输入缓存保持不变。旧行因此可能在重启后再次显示，不能据此认定云端对话恢复。
+
+本项目的 Codex 删除与残留清理不访问这份侧栏数据库，也不调用 ChatGPT 对话接口。
+
+Codex Desktop 26.1209.5187.0 把这份目录放在 `sqlite/codex.db`。核对过一个 Desktop 侧栏里有、本程序列表里没有的项目：它在 `local-projects` 里带 `chatGptBacking`（关联 ChatGPT 项目 `g-p-…`），`threads` 表里没有指派给它的线程，也没有工作目录在它根目录下的线程；`local_thread_catalog` 里它名下的记录全部是 `source_kind = 'chatgpt'`。这种项目的对话都在云端，本程序不列出它属于预期行为。
+
+## Antigravity 接入与第二轮删除审计（2026-12）
+
+核对对象：Antigravity Desktop 2.40.0（语言服务版本）、`agy` CLI 1.5.30、Claude Code 2.1.332、Codex Desktop 26.1209.5187.0（内置 CLI 0.177.4）。
+
+### Antigravity
+
+- `agy --app_data_dir <目录> conversations clean -y <id>` 在一份隔离的用户目录副本里实测（把 `USERPROFILE` 指到副本，CLI 就在副本里操作）：删除对话及其子代理的数据库、批注、锁文件和索引行，`brain/<id>/` 原样留下，`*_summaries_proto.pb` 不变。只有索引行、没有数据库的 id 报 `not found`。
+- 普通只读方式打开 WAL 模式的数据库，会在旁边生成 `-shm` 和 0 字节的 `-wal`；`immutable=1` 不会。
+- Desktop 的语言服务有 `DeleteConversation` RPC，会连 worktree、摘要缓存一起处理，但调用要带 `daemon/hub_*.json` 里的令牌，所以不用。
+- 语言服务启动时会按 `conversations/*.db` 清掉索引里的孤儿摘要（从二进制符号读出，未实测）。
+
+### Claude Code
+
+- 临时工作区的目录名是小写 projects 目录名的 SHA-256 前 16 位，用本机多个已知项目核对过；旧结构的目录只剩较早的会话。
+- 项目记忆目录按 git 仓库根取名：本机有记忆目录没有任何会话文件、而写下这些记忆的会话存在别的项目目录里的实例。
+- `fs.rmdir` 对指向非空目录的 junction 会成功。
+- `history.jsonl` 里多数行属于会话文件已不存在的会话。
+
+### Codex
+
+- 审核线程（`guardian`）占本机索引线程的大半，没有 `thread_spawn_edges` 记录；隔离实验确认删除父线程不会带走它们，其中多数的父线程已不在索引里。
+- 还有分叉线程引用时，`thread/delete` 返回 `forked history still references it`；先删分叉线程再删原线程则两次都成功。
+- 其他工具把 Desktop 包里的 `resources\codex.exe` 当 app-server 运行时，按 `WindowsApps\OpenAI.Codex_*` 路径判断会把 Desktop 误判成运行中。
+- `%LOCALAPPDATA%\OpenAI\Codex\bin` 下的 CLI 比 Desktop 包里的旧。
+
+### 没有采纳的建议
+
+- 用运行中会话的 `cwd` 阻止删除项目：要放宽「只读 pid、sessionId、status」的合规规则。
+- 收紧「相似开场白合并为同一对话」：改错字重发时较早的那份可以有任意多轮，无法只按轮数区分。
+- 调用 `claude purge` 清 `~/.claude.json` 的项目条目：它按换算后的目录名定位，会连共用该目录名的其他项目一起删。
+- 每次 `thread/delete` 前复查 Codex Desktop：每个线程多一次进程查询；仍在全部删除后、清缓存前复查。
+- Codex 的 `visualizations/`、`computer-use/`、`realtime-voice-continuity.json` 等按线程 id 存放的缓存：尚未纳入删除和残留检查。
+- 相对路径的磁盘存在性探测：只按会话读写过的文件匹配。
+
+### 验证
+
+- `pnpm test`、`pnpm typecheck` 通过。新增用例覆盖 Antigravity 的读取、删除、残留和界面状态清理，Claude 的哈希临时目录、非会话文件名、junction、确认集合、输入历史，Codex 的工作目录归属、审核线程、分叉删除顺序和状态清理的匹配范围。
+- 对真实数据只计算删除计划、不执行，核对各来源的计划内容。

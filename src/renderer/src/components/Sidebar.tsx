@@ -16,7 +16,7 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ActionResult, LiveSessions, ProjectSummary, SearchHit, SessionSummary, UiState } from '../../../shared/types'
+import type { ActionResult, LiveSessions, ProjectSummary, SearchHit, SessionSource, SessionSummary, UiState } from '../../../shared/types'
 import type { Selection } from '../App'
 import ContextMenu, { type MenuState } from './ContextMenu'
 import { ChevronRight, Close, Folder, Search } from './Icons'
@@ -41,21 +41,25 @@ interface Props {
 
 type LiveState = LiveSessions[string]
 
-function LiveDot({ state }: { state: LiveState }) {
+function LiveDot({ state, source }: { state: LiveState; source: SessionSource }) {
   const t = useT()
   return (
     <span
       className={`live-dot${state === 'busy' ? ' busy' : ''}`}
-      title={state === 'busy' ? t.claudeBusy : t.sessionOpen}
+      title={source === 'antigravity' ? t.agyBusy : state === 'busy' ? t.claudeBusy : t.sessionOpen}
     />
   )
 }
 
+// Grok conversations are still read by the main process; the sidebar no longer offers them.
 const SOURCES = [
   ['claude', 'Claude'],
   ['codex', 'Codex'],
-  ['grok', 'Grok'],
+  ['antigravity', 'Antigravity'],
 ] as const
+
+/** Sources whose conversations continue in a terminal; the others continue in their own desktop apps. */
+const inTerminal = (source: SessionSource): boolean => source === 'claude' || source === 'grok'
 
 /** Sessions shown per project before "显示更多" */
 const PAGE = 8
@@ -166,8 +170,7 @@ export default function Sidebar(props: Props) {
       y: e.clientY,
       items: [
         ...(p.path ? [{ label: t.openExplorer, onSelect: () => void window.api.openPath(p.path) }] : []),
-        // Codex conversations are continued in Codex Desktop.
-        ...(p.source !== 'codex'
+        ...(inTerminal(p.source)
           ? [{ label: t.openTerminal, onSelect: () => latest.current.props.onOpenProjectInTerminal(p.key) }]
           : []),
         // Grok keeps no per-project memory folder here.
@@ -193,8 +196,7 @@ export default function Sidebar(props: Props) {
       items: [
         { label: t.exportMarkdown, onSelect: () => void latest.current.props.onExportSession(p.key, s) },
         ...(!isLive ? [
-          // Codex conversations are continued in Codex Desktop.
-          ...(p.source !== 'codex' ? [{ label: t.openTerminal, onSelect: () => latest.current.props.onOpenInTerminal(p.key, s.id) }] : []),
+          ...(inTerminal(p.source) ? [{ label: t.openTerminal, onSelect: () => latest.current.props.onOpenInTerminal(p.key, s.id) }] : []),
           // Grok titles are set inside Grok (/rename).
           ...(p.source === 'claude' ? [{ label: t.rename, onSelect: () => setEditing(`s:${p.key}:${s.id}`) }] : []),
           { label: t.delete, danger: true, onSelect: () => latest.current.props.onDeleteSession(p.key, s) },
@@ -402,7 +404,7 @@ const ProjectItem = memo(function ProjectItem(props: ItemProps) {
         <Folder className="folder" width={16} height={16} />
         <span className="project-name">{project.projectless ? t.noProject : project.name}</span>
         {/* Collapsed projects still show that one of their conversations is running. */}
-        {!open && projectLive && <LiveDot state={projectLive} />}
+        {!open && projectLive && <LiveDot state={projectLive} source={project.source} />}
         <span className="count">{sessions.length}</span>
       </div>
       {open && (
@@ -497,7 +499,7 @@ const SessionRow = memo(function SessionRow({
         onMenu(e, project, s)
       }}
     >
-      {live && <LiveDot state={live} />}
+      {live && <LiveDot state={live} source={project.source} />}
       {editing ? (
         <InlineEdit
           initial={s.title || t.untitled}

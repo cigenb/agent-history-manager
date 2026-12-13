@@ -1446,6 +1446,27 @@ body.resizing .resizer {
      (which table columns size from) still keeps whole words like "manage.ts" intact. */
   overflow-wrap: break-word;
 }
+/* Paths that open in File Explorer: inline code in answers, drive paths in prompts, links to files. */
+.path-link,
+.md a.file-link {
+  cursor: pointer;
+  text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 3px;
+}
+.path-link:hover,
+.md a.file-link:hover {
+  color: var(--accent);
+}
+.path-link.missing,
+.md a.file-link.missing {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+/* The path is gone and its nearest existing folder was opened instead. */
+.path-link.moved,
+.md a.file-link.moved {
+  color: var(--muted);
+}
 
 .table-wrap {
   overflow-x: auto;
@@ -1602,6 +1623,81 @@ body.resizing .resizer {
 }
 .fab:hover {
   color: var(--text);
+}
+
+/* The chat body holds the scroll area and its floating buttons, so the buttons stay above the composer. */
+.chat-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.composer {
+  flex: none;
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 6px 40px 10px;
+}
+.composer-box {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 8px 8px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.composer-box:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.composer-box textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 200px;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14.5px;
+  line-height: 1.5;
+  padding: 4px 0;
+}
+.composer-box textarea::placeholder {
+  color: var(--faint);
+}
+.composer-send {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: #fff;
+  transition: opacity 0.12s;
+}
+.composer-send:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.composer-note {
+  margin-top: 6px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+.composer-note.copied {
+  color: var(--muted);
+}
+.composer-note.failed {
+  color: var(--diff-del-text);
 }
 
 .findbar {

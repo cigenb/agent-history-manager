@@ -2,18 +2,21 @@ import { app, BrowserWindow, ipcMain, nativeTheme, shell, screen, dialog } from 
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, watch, type FSWatcher } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, extname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, extname, join, resolve, win32 } from 'node:path'
 import { DELETED_NOTES } from '../shared/types'
 import type {
   DeleteKind,
   DeleteTarget,
   DocFile,
   LiveSessions,
+  PathOpenResult,
   ProjectSummary,
   SaveMarkdownResult,
   SessionSource,
   UiState,
 } from '../shared/types'
+import { agyHomeDir, agyHomes, agyRunning, isAgyKey, loadAgyAgent, loadAgySession, scanAgy } from './antigravity'
 import { CODEX_HOME, isCodexKey, loadCodexAgent, loadCodexSession, scanCodex } from './codex'
 import { GROK_SESSIONS_DIR, GrokIndex, isGrokKey, loadGrokAgent, loadGrokSession } from './grok'
 import {
@@ -35,6 +38,11 @@ import { Store } from './store'
 const TITLEBAR_HEIGHT = 40
 const MARKDOWN_EXT = new Set(['.md', '.mdx', '.markdown'])
 const MAX_DOC_BYTES = 8 * 1024 * 1024
+/** Opening these with their default app would run them (scripts, installers, shortcuts, registry files). */
+const RUNNABLE_EXT = new Set([
+  '.exe', '.com', '.scr', '.pif', '.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
+  '.hta', '.msi', '.msp', '.msc', '.cpl', '.reg', '.lnk', '.url', '.jar', '.py', '.pyw', '.appref-ms', '.application',
+])
 
 // bg must match --bg in styles.css (window background before the page paints).
 const theme = (): { bg: string; symbol: string } =>
@@ -76,6 +84,7 @@ let lastProjects: ProjectSummary[] = []
 let watcher: FSWatcher | null = null
 let grokWatcher: FSWatcher | null = null
 let codexWatcher: FSWatcher | null = null
+const agyWatchers: FSWatcher[] = []
 let liveWatcher: FSWatcher | null = null
 let liveInterval: NodeJS.Timeout | null = null
 
@@ -213,7 +222,7 @@ function startWatching(): void {
   try {
     // Thread index, history projection and Desktop's state file; Codex's log database here changes constantly.
     codexWatcher = watch(CODEX_HOME, (_event, filename) => {
-      if (filename && !/^((state|thread_history)_\d+\.sqlite(-wal)?|\.codex-global-state\.json|session_index\.jsonl)$/.test(String(filename))) return
+      if (filename && !/^((state|thread_history)_\d+\.sqlite(-wal)?|\.codex-global-state\.(json|sqlite(-wal)?)|session_index\.jsonl)$/.test(String(filename))) return
       if (codexTimer) clearTimeout(codexTimer)
       codexTimer = setTimeout(() => {
         codexTimer = null
@@ -227,6 +236,54 @@ function startWatching(): void {
   } catch {
     /* Codex not installed */
   }
+  let agyTimer: NodeJS.Timeout | null = null
+  void agyHomes().then((homes) => {
+    for (const home of homes) {
+      try {
+        // Each data folder's conversation index; the folder's other files change constantly while an agent works.
+        const w = watch(agyHomeDir(home), (_event, filename) => {
+          if (filename && !/^conversation_summaries\.db(-wal)?$/.test(String(filename))) return
+          if (agyTimer) clearTimeout(agyTimer)
+          agyTimer = setTimeout(() => {
+            agyTimer = null
+            win?.webContents.send('projects:changed')
+          }, 1500)
+        })
+        w.on('error', () => w.close())
+        agyWatchers.push(w)
+      } catch {
+        /* folder went away */
+      }
+    }
+  })
+}
+
+/**
+ * A path written in a conversation, as a drive path: `~` and a leading `%VAR%` expanded, a relative path resolved
+ * against `base`. Null for anything else. UNC and device paths are refused: touching one makes Windows
+ * authenticate to that host.
+ */
+function conversationPath(raw: unknown, base: unknown): string | null {
+  if (typeof raw !== 'string' || !raw || raw.length > 2000) return null
+  const expanded = /^[~%]/.test(raw)
+  let p = raw.replace(/^~(?=[\\/]|$)/, () => homedir()).replace(/^%([A-Za-z_][A-Za-z0-9_()]*)%/, (m, name: string) => process.env[name] ?? m)
+  if (!/^[A-Za-z]:[\\/]/.test(p)) {
+    // What `~` or a variable did not turn into a drive path is not a path below the conversation's folder
+    // either; nor is anything with a colon in it (`D:name` is relative to that drive's current folder).
+    if (expanded || p.includes(':') || /^[\\/]/.test(p)) return null
+    if (typeof base !== 'string' || !/^[A-Za-z]:[\\/]/.test(base)) return null
+    p = win32.resolve(base, p)
+  }
+  p = win32.normalize(p)
+  // A further colon names an NTFS stream (`tool.exe::$DATA`), which would get past the check on the extension.
+  return /^[A-Za-z]:\\/.test(p) && !p.includes(':', 2) ? p : null
+}
+
+/** Live state the sidebar shows: sessions open in Claude Code, and Antigravity conversations being worked on. */
+async function allLiveSessions(): Promise<LiveSessions> {
+  const live = await liveSessions()
+  for (const id of await agyRunning()) live[id] = 'busy'
+  return live
 }
 
 /** Last pushed live state, so the renderer only hears about real changes (status files are rewritten often). */
@@ -237,7 +294,7 @@ function serializeLive(live: LiveSessions): string {
 }
 
 async function pushLiveIfChanged(): Promise<void> {
-  const live = await liveSessions()
+  const live = await allLiveSessions()
   const json = serializeLive(live)
   if (json === liveJson) return
   liveJson = json
@@ -272,8 +329,8 @@ const deletedNote = () => DELETED_NOTES[store.getUi(app.getLocale()).language ??
 function registerIpc(): void {
   onDeleteProgress((done, total) => win?.webContents.send('delete:progress', done, total))
   ipcMain.handle('projects:list', async () => {
-    const [claude, codex, grok] = await Promise.all([index.scan(), scanCodex(), grokIndex.scan()])
-    lastProjects = [...claude, ...codex, ...grok]
+    const [claude, codex, agy, grok] = await Promise.all([index.scan(), scanCodex(), scanAgy(), grokIndex.scan()])
+    lastProjects = [...claude, ...codex, ...agy, ...grok]
     void searchIndex.update(lastProjects)
     return lastProjects
   })
@@ -281,6 +338,7 @@ function registerIpc(): void {
     const hit = findSession(lastProjects, projectKey, id)
     if (!hit) return null
     if (isCodexKey(projectKey)) return loadCodexSession(hit.project, hit.family)
+    if (isAgyKey(projectKey)) return loadAgySession(hit.project, hit.family)
     if (isGrokKey(projectKey)) return loadGrokSession(hit.project, hit.family, hit.version)
     return loadSession(hit.project, hit.family, hit.version)
   })
@@ -288,6 +346,7 @@ function registerIpc(): void {
     const hit = findSession(lastProjects, projectKey, fileId)
     if (!hit) return null
     if (isCodexKey(projectKey)) return loadCodexAgent(hit.version.id, agentId)
+    if (isAgyKey(projectKey)) return loadAgyAgent(hit.version, agentId)
     return isGrokKey(projectKey) ? loadGrokAgent(hit.version, agentId) : loadAgent(hit.version, agentId)
   })
   ipcMain.handle('sessions:search', (_e, query: string, temp: boolean, source: SessionSource) =>
@@ -330,9 +389,11 @@ function registerIpc(): void {
     openInTerminal(lastProjects, projectKey, id),
   )
   ipcMain.handle('delete:plan', (_e, target: DeleteTarget) => planDelete(lastProjects, target))
-  ipcMain.handle('delete:run', (_e, target: DeleteTarget, kinds: DeleteKind[]) => runDelete(lastProjects, target, kinds))
+  ipcMain.handle('delete:run', (_e, target: DeleteTarget, kinds: DeleteKind[], confirmed?: string[]) =>
+    runDelete(lastProjects, target, kinds, Array.isArray(confirmed) ? confirmed : undefined),
+  )
   ipcMain.handle('live:get', async () => {
-    const live = await liveSessions()
+    const live = await allLiveSessions()
     liveJson = serializeLive(live)
     return live
   })
@@ -359,10 +420,33 @@ function registerIpc(): void {
     await shell.openPath(p)
   })
   ipcMain.handle('shell:showInFolder', (_e, p: string) => shell.showItemInFolder(p))
+  // A path written in a conversation: shown in File Explorer, or opened in its default app when asked to. Files
+  // that would run when opened are only ever shown. A path that is gone leads to the nearest folder still there.
+  ipcMain.handle('path:open', async (_e, raw: string, open: boolean, base?: string): Promise<PathOpenResult> => {
+    const p = conversationPath(raw, base)
+    if (!p) return 'missing'
+    try {
+      const st = await stat(p)
+      if (st.isDirectory()) return (await shell.openPath(p)) === '' ? 'exact' : 'missing'
+      if (open && !RUNNABLE_EXT.has(extname(p).toLowerCase())) return (await shell.openPath(p)) === '' ? 'exact' : 'missing'
+      shell.showItemInFolder(p)
+      return 'exact'
+    } catch {
+      for (let dir = dirname(p); dir !== dirname(dir); dir = dirname(dir)) {
+        try {
+          if ((await stat(dir)).isDirectory()) return (await shell.openPath(dir)) === '' ? 'parent' : 'missing'
+        } catch {
+          /* keep going up */
+        }
+      }
+      return 'missing'
+    }
+  })
   // Current content of a Markdown file Claude edited; only Markdown files, the only edits the viewer shows.
   ipcMain.handle('doc:read', async (_e, path: string, base: string): Promise<DocFile | null> => {
     const full = resolve(base, path)
-    if (!MARKDOWN_EXT.has(extname(full).toLowerCase())) return null
+    // Local drives only, as for paths opened from a conversation.
+    if (!/^[A-Za-z]:\\/.test(full) || !MARKDOWN_EXT.has(extname(full).toLowerCase())) return null
     try {
       if ((await stat(full)).size > MAX_DOC_BYTES) return null
       return { path: full, content: await readFile(full, 'utf8') }
@@ -439,6 +523,7 @@ if (staleDataDir) {
     watcher?.close()
     grokWatcher?.close()
     codexWatcher?.close()
+    for (const w of agyWatchers) w.close()
     liveWatcher?.close()
     if (liveInterval) clearInterval(liveInterval)
     store?.flush()

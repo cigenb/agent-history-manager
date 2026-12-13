@@ -1,7 +1,12 @@
 import type { SessionDetail } from '../../../shared/types'
 
 /** Product name for the front matter, and the speaker heading of answers */
-const NAMES = { claude: ['Claude Code', 'Claude'], codex: ['Codex', 'Codex'], grok: ['Grok', 'Grok'] } as const
+const NAMES = {
+  claude: ['Claude Code', 'Claude'],
+  codex: ['Codex', 'Codex'],
+  antigravity: ['Antigravity', 'Antigravity'],
+  grok: ['Grok', 'Grok'],
+} as const
 
 const cleanPrompt = (text: string): string => text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
 

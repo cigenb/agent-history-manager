@@ -1,10 +1,16 @@
-/** Claude Code conversations live in ~/.claude/projects, Codex threads in ~/.codex, Grok conversations in ~/.grok/sessions. */
-export type SessionSource = 'claude' | 'codex' | 'grok'
+/**
+ * Claude Code conversations live in ~/.claude/projects, Codex threads in ~/.codex, Antigravity conversations in
+ * ~/.gemini, Grok conversations in ~/.grok/sessions.
+ */
+export type SessionSource = 'claude' | 'codex' | 'antigravity' | 'grok'
 
 /** One session file. */
 export interface SessionVersion {
   id: string
-  /** Claude: folder under ~/.claude/projects holding `<id>.jsonl`. Grok: folder under ~/.grok/sessions holding `<id>/`. Codex: empty */
+  /**
+   * Claude: folder under ~/.claude/projects holding `<id>.jsonl`. Grok: folder under ~/.grok/sessions holding
+   * `<id>/`. Antigravity: data folder under ~/.gemini holding `conversations/<id>.db`. Codex: empty
+   */
   dir: string
   title: string
   /** Epoch ms of the last user/assistant record */
@@ -30,12 +36,15 @@ export interface SessionSummary extends SessionVersion {
 
 export interface ProjectSummary {
   source: SessionSource
-  /** Lower-cased start directory; sessions from several ~/.claude/projects folders can share it. Grok keys start with `grok:` */
+  /**
+   * Lower-cased start directory; sessions from several ~/.claude/projects folders can share it. Other sources
+   * prefix their keys: `codex:`, `agy:`, `grok:`
+   */
   key: string
   /** Directory the sessions were started in (first record's `cwd`) */
   path: string
   name: string
-  /** Codex Desktop's group of threads started without a project; it has no path */
+  /** Codex Desktop's or Antigravity's group of conversations started without a project; it has no path */
   projectless?: boolean
   isTemp: boolean
   lastActivity: number
@@ -127,7 +136,12 @@ export interface SessionDetail {
   turns: Turn[]
   firstTime: number
   lastTime: number
+  /** Absolute paths of files the conversation's tool calls read or wrote; a bare file name in an answer is matched against them */
+  files?: string[]
 }
+
+/** What opening a path written in a conversation did: shown itself, shown its nearest existing parent folder, or nothing */
+export type PathOpenResult = 'exact' | 'parent' | 'missing'
 
 export type Language = 'zh' | 'en'
 
@@ -144,12 +158,12 @@ export interface UiState {
 }
 
 /** What a deletable path is; the delete dialog lets the user pick which kinds to remove. */
-export type DeleteKind = 'sessions' | 'artifacts' | 'history' | 'temp' | 'memory' | 'output' | 'cache'
+export type DeleteKind = 'sessions' | 'artifacts' | 'history' | 'temp' | 'memory' | 'output' | 'cache' | 'unverified'
 
 export type DeleteTarget =
   | { kind: 'session'; projectKey: string; id: string }
   | { kind: 'project'; projectKey: string }
-  /** Leftovers outside the list; `projectKey` is `residue` for Claude Code, `codex:residue` or `grok:residue` */
+  /** Leftovers outside the list; `projectKey` is `residue` for Claude Code, `codex:residue`, `agy:residue` or `grok:residue` */
   | { kind: 'residue'; projectKey: string }
 
 export interface DeleteItem {
@@ -166,8 +180,9 @@ export interface DeletePlan {
   /**
    * grok: everything is deleted permanently with `grok sessions delete`; kinds cannot be deselected.
    * codex: Codex deletes the threads permanently and Desktop's entries for them are removed; files go to the Recycle Bin.
+   * agy: `agy conversations clean` deletes the conversations permanently; their folders go to the Recycle Bin.
    */
-  mode?: 'grok' | 'codex'
+  mode?: 'grok' | 'codex' | 'agy'
   /** Kinds the dialog leaves unchecked at first, e.g. project memories found during a leftover check */
   unchecked?: DeleteKind[]
 }
@@ -244,17 +259,19 @@ export interface MemoryBackup {
   changed: string[]
 }
 
-/** Session file id → state, for sessions open in a running Claude Code process */
+/** Session file id → state, for sessions open in a running Claude Code process and Antigravity conversations being worked on */
 export type LiveSessions = Record<string, 'idle' | 'busy'>
 
 export type ActionError =
   | { code: 'session-open' | 'session-missing' | 'project-missing' | 'name-empty' | 'memory-missing' | 'backup-missing' | 'export-failed' }
+  /** What would be deleted is no longer what the user confirmed */
+  | { code: 'plan-changed' }
   | { code: 'trash-failed' | 'memory-update-failed' | 'backup-changed'; files: string[] }
   | { code: 'directory-missing'; path: string }
   | { code: 'memory-linked-path'; path: string }
   | { code: 'terminal-failed' | 'rename-failed' | 'backup-failed' | 'grok-failed'; detail: string }
-  | { code: 'grok-session-open' | 'codex-running' }
-  | { code: 'codex-failed'; detail: string }
+  | { code: 'grok-session-open' | 'codex-running' | 'agy-running' | 'agy-session-open' }
+  | { code: 'codex-failed' | 'agy-failed'; detail: string }
   | { code: 'restore-failed'; detail: string; path: string }
 
 export interface ActionResult {
@@ -310,6 +327,13 @@ export interface Api {
   openPath(path: string): Promise<void>
   /** File Explorer with the file selected */
   showInFolder(path: string): Promise<void>
+  /**
+   * Shows a path written in a conversation in File Explorer: a file selected in its folder, a folder opened.
+   * With `open`, a file opens in its default app instead, unless opening it would run it. A relative path
+   * resolves against `base`; `~` and a leading `%VAR%` are expanded. A path that no longer exists opens its
+   * nearest existing parent folder
+   */
+  openFile(path: string, open: boolean, base?: string): Promise<PathOpenResult>
   /** A Markdown file's current content; a relative `path` resolves against `base`. Null when unreadable */
   readMarkdown(path: string, base: string): Promise<DocFile | null>
   /** Windows Recycle Bin, where deleted sessions and memories go */
@@ -330,8 +354,11 @@ export interface Api {
   /** New Windows Terminal tab in the project directory starting a new `claude` conversation */
   openProjectInTerminal(projectKey: string): Promise<ActionResult>
   planDelete(target: DeleteTarget): Promise<DeletePlan>
-  /** Moves the planned files of the chosen kinds to the Recycle Bin */
-  runDelete(target: DeleteTarget, kinds: DeleteKind[]): Promise<ActionResult>
+  /**
+   * Moves the planned files of the chosen kinds to the Recycle Bin. `confirmed`: the paths the dialog showed; a
+   * plan that has since grown is refused with `plan-changed`
+   */
+  runDelete(target: DeleteTarget, kinds: DeleteKind[], confirmed: string[]): Promise<ActionResult>
   /** Paths handled so far by the running deletion's Recycle Bin moves */
   onDeleteProgress(cb: (done: number, total: number) => void): () => void
   /**

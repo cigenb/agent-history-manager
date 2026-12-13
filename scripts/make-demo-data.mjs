@@ -1,16 +1,18 @@
-// Builds fictional Claude Code and Grok data for screenshots and can start the packaged app on it, so screenshots never
-// show real projects or conversations. Everything lives under one folder (default `.demo` in the repo):
+// Builds fictional Claude Code, Antigravity and Grok data for screenshots and can start the packaged app on it, so
+// screenshots never show real projects or conversations. Everything lives under one folder (default `.demo` in the
+// repo):
 //
 //   node scripts/make-demo-data.mjs [--root <dir>] [--launch]
 //
-// --launch runs release\win-unpacked with USERPROFILE / TEMP pointed into that folder (the app finds
-// ~/.claude and the per-session temp folders through them) and its own --data-dir, set to English.
+// --launch runs release\win-unpacked with USERPROFILE / TEMP / APPDATA pointed into that folder (the app finds
+// ~/.claude, ~/.gemini and the per-session temp folders through them) and its own --data-dir, set to English.
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)
@@ -324,7 +326,9 @@ for (const [i, a] of agents.entries()) {
 // Folders the delete dialog lists as separate categories.
 await write(join(claudeDir, 'file-history', reviewSession, 'cache.py@v1'), 'def cache_key(lat, lon):\n    ...\n')
 await write(join(claudeDir, 'session-env', reviewSession, 'env.json'), '{}\n')
-await write(join(tempDir, 'claude', folderOf(weather.cwd), reviewSession, 'notes.txt'), 'scratch\n')
+// Claude Code names a project's temp folder after a hash of its projects folder name.
+const tempName = (cwd) => createHash('sha256').update(folderOf(cwd).toLowerCase()).digest('hex').slice(0, 16)
+await write(join(tempDir, 'claude', tempName(weather.cwd), reviewSession, 'scratchpad', 'notes.txt'), 'scratch\n')
 
 const memoryDir = join(weather.dir, 'memory')
 const memories = [
@@ -379,6 +383,79 @@ await write(join(grokDir, 'updates.jsonl'), [
   { timestamp: BASE / 1000, params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Background configuration check completed.' } } } },
   { timestamp: BASE / 1000, params: { update: { sessionUpdate: 'turn_completed' } } },
 ].map((r) => JSON.stringify(r)).join('\n') + '\n')
+// ---- Antigravity: one Desktop project with a conversation and its subagent -----------------
+
+/** One protobuf field: a number as a varint, anything else length-delimited. */
+function pb(num, value) {
+  const varint = (n) => {
+    const out = []
+    for (; n > 127; n = Math.floor(n / 128)) out.push((n % 128) | 0x80)
+    return Buffer.from([...out, n])
+  }
+  if (typeof value === 'number') return Buffer.concat([varint(num * 8), varint(value)])
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value)
+  return Buffer.concat([varint(num * 8 + 2), varint(bytes.length), bytes])
+}
+const agyHome = join(home, '.gemini', 'antigravity')
+const agyProject = uuidFrom('agy:project:cli-toolkit')
+const agyTalk = uuidFrom('agy:cli-toolkit:benchmarks')
+const agyChild = uuidFrom('agy:cli-toolkit:benchmarks:profiler')
+const benchDoc = join(cli.cwd, 'docs', 'benchmarks.md')
+const BENCH = '# Startup benchmarks\n\n| Command | Before | After |\n|---|---|---|\n| `toolkit --version` | 410 ms | 95 ms |\n| `toolkit sync --dry-run` | 620 ms | 240 ms |\n'
+await write(benchDoc, BENCH)
+/** Step rows: [type, payload, tool call]. 14 prompt, 15 reply, 101 message, 132 tool call. */
+async function agyConversation(id, steps) {
+  await mkdir(join(agyHome, 'conversations'), { recursive: true })
+  const db = new DatabaseSync(join(agyHome, 'conversations', id + '.db'))
+  db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, has_subtrajectory numeric, metadata blob, step_payload blob)')
+  const add = db.prepare('INSERT INTO steps VALUES (?, ?, 3, 0, ?, ?)')
+  steps.forEach(([type, payload, call], i) => {
+    const time = pb(1, pb(1, Math.floor(BASE / 1000) - 7200 + i * 45))
+    add.run(i, type, call ? Buffer.concat([time, pb(4, Buffer.concat([pb(2, call[0]), pb(3, JSON.stringify(call[1]))]))]) : time, payload)
+  })
+  db.close()
+}
+const agyPrompt = (text) => [14, pb(19, pb(2, text))]
+const agyReply = (text, tools = false) => [15, pb(20, Buffer.concat([...(text ? [pb(1, text)] : []), ...(tools ? [pb(7, pb(2, 'tool'))] : [])]))]
+const agyTool = (name, args) => [132, pb(140, 'output'), [name, args]]
+const agyMessage = (sender, text) => [101, pb(114, pb(4, Buffer.concat([pb(3, sender), pb(4, text)])))]
+await agyConversation(agyTalk, [
+  agyPrompt('Measure startup time before and after the lazy config change and write the numbers to docs/benchmarks.md.'),
+  agyReply('', true),
+  agyTool('invoke_subagent', { Role: 'Startup profiler', Prompt: 'Profile `toolkit --version` and `toolkit sync --dry-run` on both commits.' }),
+  agyReply('The profiler is running both commits. I will write the table once it reports back.'),
+  agyMessage(agyChild, 'Both commands measured, 20 runs each.'),
+  agyReply('', true),
+  agyTool('write_file', { Path: benchDoc, Content: BENCH }),
+  agyReply('Startup is about four times faster for `--version` and more than twice as fast for `sync --dry-run`. The table is in `docs/benchmarks.md`.'),
+])
+await agyConversation(agyChild, [
+  agyMessage(agyTalk, 'Profile `toolkit --version` and `toolkit sync --dry-run` on both commits.'),
+  agyReply('', true),
+  agyTool('run_command', { CommandLine: 'hyperfine "toolkit --version"' }),
+  agyTool('send_message', { Message: 'Both commands measured, 20 runs each: `--version` 410 ms → 95 ms, `sync --dry-run` 620 ms → 240 ms.', Recipient: agyTalk }),
+])
+{
+  const index = new DatabaseSync(join(agyHome, 'conversation_summaries.db'))
+  index.exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, step_count integer, last_modified_time datetime,
+    workspace_uris text, status text, project_id text, agent_name text, parent_conversation_id text, killed numeric, not_fully_idle numeric)`)
+  const add = index.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', ?, ?, ?, 0, 0)`)
+  const when = new Date(BASE - 110 * 60_000).toISOString().replace('T', ' ').replace('Z', '+00:00')
+  const uri = JSON.stringify([pathToFileURL(cli.cwd).href])
+  add.run(agyTalk, 'Benchmark startup time', 8, when, uri, agyProject, '', '')
+  add.run(agyChild, '', 4, when, uri, agyProject, 'self', agyTalk)
+  index.close()
+}
+await write(
+  join(home, '.gemini', 'config', 'projects', agyProject + '.json'),
+  JSON.stringify({ id: agyProject, name: 'cli-toolkit', projectResources: { resources: [{ gitFolder: { folderUri: pathToFileURL(cli.cwd).href } }] } }),
+)
+await write(
+  join(agyHome, 'brain', agyTalk, '.system_generated', 'subagents', agyChild + '.json'),
+  JSON.stringify({ conversationId: agyChild, subagentDescriptor: { typeName: 'self', role: 'Startup profiler' }, spawnStepIndex: 2 }),
+)
+await write(join(agyHome, 'brain', agyChild, '.system_generated', 'logs', 'transcript.jsonl'), '')
+
 const changelog = join(cli.cwd, 'CHANGELOG.md')
 const CHANGELOG = '# Changelog\n\n## 1.2.0\n\n- `--json` output for every command\n- `sync`: automatic retry for transient network errors (up to 3 attempts)\n- Faster startup: config is parsed lazily\n'
 await write(changelog, CHANGELOG)
@@ -424,7 +501,16 @@ if (argv.includes('--launch')) {
     process.exit(1)
   }
   spawn(exe, [`--data-dir=${appData}`], {
-    env: { ...process.env, USERPROFILE: home, CODEX_HOME: join(home, '.codex'), GROK_HOME: join(home, '.grok'), TEMP: tempDir, TMP: tempDir },
+    env: {
+      ...process.env,
+      USERPROFILE: home,
+      APPDATA: join(home, 'AppData', 'Roaming'),
+      LOCALAPPDATA: join(home, 'AppData', 'Local'),
+      CODEX_HOME: join(home, '.codex'),
+      GROK_HOME: join(home, '.grok'),
+      TEMP: tempDir,
+      TMP: tempDir,
+    },
     detached: true,
     stdio: 'ignore',
   }).unref()

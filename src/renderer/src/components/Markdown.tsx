@@ -4,6 +4,7 @@ import ReactMarkdown, { type Components } from 'react-markdown'
 import rehypeHighlight from 'rehype-highlight'
 import remarkGfm from 'remark-gfm'
 import { Check, Copy } from './Icons'
+import { PathCode, resolveLink, resolvePath, usePathOpener, usePathScope } from './PathLink'
 
 export function CopyButton({
   getText,
@@ -53,13 +54,43 @@ function CodeBlock({ children, className }: { children?: ReactNode; className?: 
   )
 }
 
-const components: Components = {
-  pre: ({ children, className }) => <CodeBlock className={className}>{children}</CodeBlock>,
-  a: ({ href, children }) => (
+/** Inline code that names a path the conversation's scope can open is a link to it. */
+function InlineCode({ className, children }: { className?: string; children?: ReactNode }) {
+  const scope = usePathScope()
+  const text = typeof children === 'string' ? children : null
+  // Code blocks carry a language class or end with a newline; only inline code can be a clickable path.
+  const path = text && !className && !text.includes('\n') ? resolvePath(text, scope) : null
+  return path ? <PathCode text={text!} path={path} /> : <code className={className}>{children}</code>
+}
+
+/** A link to a file (`[name](docs/plan.md)`) opens like a path; web links open in the browser. */
+function Link({ href, children }: { href?: string; children?: ReactNode }) {
+  const scope = usePathScope()
+  // No scheme and not an anchor: a path relative to the conversation's folder.
+  const target = scope && href && !/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^(#|\/\/|\\\\)/.test(href) ? resolveLink(href, scope) : null
+  return target ? <FileLink path={target}>{children}</FileLink> : (
     <a href={href} target="_blank" rel="noreferrer">
       {children}
     </a>
-  ),
+  )
+}
+
+function FileLink({ path, children }: { path: string; children?: ReactNode }) {
+  const { className, ...opener } = usePathOpener(path)
+  return (
+    <a href="#" className={className.replace('path-link', 'file-link')} {...opener}>
+      {children}
+    </a>
+  )
+}
+
+const components: Components = {
+  code: InlineCode,
+  pre: ({ children, className }) => <CodeBlock className={className}>{children}</CodeBlock>,
+  a: Link,
+  // Answers are text: a picture reference could only point at the web (blocked) or at a file path, and loading a
+  // path on another host makes Windows authenticate to it.
+  img: ({ alt }) => <>{alt}</>,
   table: ({ children }) => (
     <div className="table-wrap">
       <table>{children}</table>

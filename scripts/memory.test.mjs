@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createReadStream, promises as disk } from 'node:fs'
+import { createReadStream, promises as disk, readFileSync, statSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -25,7 +25,7 @@ io.readFile = async (...args) => {
   if (args[0] === failRead) throw Object.assign(new Error('fixture read denied'), { code: 'EACCES' })
   return disk.readFile(...args)
 }
-globalThis.memoryTest = { home, io, createReadStream }
+globalThis.memoryTest = { home, io, createReadStream, readFileSync, statSync }
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === 'node:os' || specifier === 'node:fs') return { url: 'memory-test:' + specifier, shortCircuit: true }
@@ -36,7 +36,7 @@ registerHooks({
   },
   load(url, context, next) {
     if (url === 'memory-test:node:os') return { format: 'module', shortCircuit: true, source: 'export const homedir = () => globalThis.memoryTest.home' }
-    if (url === 'memory-test:node:fs') return { format: 'module', shortCircuit: true, source: 'export const promises = globalThis.memoryTest.io; export const createReadStream = globalThis.memoryTest.createReadStream' }
+    if (url === 'memory-test:node:fs') return { format: 'module', shortCircuit: true, source: 'export const promises = globalThis.memoryTest.io; export const { createReadStream, readFileSync, statSync } = globalThis.memoryTest' }
     return next(url, context)
   },
 })

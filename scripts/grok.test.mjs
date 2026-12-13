@@ -157,3 +157,16 @@ test('Grok answer-only sessions return to the normal view after a prompt is appe
   assert.equal(updated.headless, false)
   assert.equal(updated.title, 'Continue normally')
 })
+
+test('a subagent session without a readable summary does not hide its siblings', async () => {
+  const dir = await session('parent-two', { generated_title: 'Two agents' }, [user('Go', 0), agent('ok')])
+  for (const id of ['good-child', 'broken-child']) {
+    await mkdir(join(dir, 'subagents', id), { recursive: true })
+    await writeFile(join(dir, 'subagents', id, 'meta.json'), JSON.stringify({ child_session_id: id, description: id, status: 'completed' }))
+  }
+  await session('good-child', { session_kind: 'subagent' }, [user('Task', 0), agent('GOOD')])
+  await mkdir(join(folder, 'broken-child'), { recursive: true })
+  await writeFile(join(folder, 'broken-child', 'updates.jsonl'), agent('partial') + '\n')
+  const detail = await loadGrokAgent({ id: 'parent-two', dir: encodeURIComponent(cwd), title: '', lastActivity: 0, promptCount: 1 }, 'good-child')
+  assert.equal(detail.turns.at(-1).text, 'GOOD')
+})

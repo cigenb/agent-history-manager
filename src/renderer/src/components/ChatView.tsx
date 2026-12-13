@@ -1,10 +1,12 @@
 import { useT, useLanguage } from '../i18n'
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ImageData, SessionDetail, Turn } from '../../../shared/types'
+import Composer from './Composer'
 import DocEdits, { type PreviewDoc } from './DocEditCard'
 import FindBar from './FindBar'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Close } from './Icons'
 import Markdown, { CopyButton } from './Markdown'
+import { PathScopeProvider, TextWithPaths } from './PathLink'
 import { clock, dateTime, dayKey, dayLabel } from '../lib/time'
 
 /** A content search hit to scroll to and highlight once its session file is shown. */
@@ -341,57 +343,63 @@ export default memo(function ChatView({ detail, loading, hasSelection, focus, on
   return (
     <main className="chat">
       {findOpen && <FindBar onClose={() => setFindOpen(false)} />}
-      <div className={`chat-scroll${loading ? ' dim' : ''}`} ref={scrollRef} onScroll={onScroll}>
-        <header className="chat-header">
-          <div className="chat-meta">
-            <span>
-              {dateTime(detail.firstTime, language)} — {dateTime(detail.lastTime, language)}
-            </span>
-            {detail.versions.length > 1 && <VersionPicker detail={detail} onSwitch={onSwitchVersion} />}
+      <div className="chat-body">
+        <div className={`chat-scroll${loading ? ' dim' : ''}`} ref={scrollRef} onScroll={onScroll}>
+          <header className="chat-header">
+            <div className="chat-meta">
+              <span>
+                {dateTime(detail.firstTime, language)} — {dateTime(detail.lastTime, language)}
+              </span>
+              {detail.versions.length > 1 && <VersionPicker detail={detail} onSwitch={onSwitchVersion} />}
+            </div>
+          </header>
+          <div className="turns" ref={turnsRef}>
+            {detail.turns.length === 0 && <div className="empty-hint">{t.noTurns}</div>}
+            <PathScopeProvider base={detail.path} files={detail.files}>
+              <TurnList
+                key={detail.id}
+                turns={detail.turns}
+                base={detail.path}
+                hitTurn={hit?.turn ?? -1}
+                hitReveal={hit?.reveal ?? null}
+                onPreviewDoc={onPreviewDoc}
+                onImage={setLightbox}
+              />
+            </PathScopeProvider>
           </div>
-        </header>
-        <div className="turns" ref={turnsRef}>
-          {detail.turns.length === 0 && <div className="empty-hint">{t.noTurns}</div>}
-          <TurnList
-            key={detail.id}
-            turns={detail.turns}
-            base={detail.path}
-            hitTurn={hit?.turn ?? -1}
-            hitReveal={hit?.reveal ?? null}
-            onPreviewDoc={onPreviewDoc}
-            onImage={setLightbox}
-          />
+        </div>
+  
+        <div className="scroll-btns">
+          {!edge.top && (
+            <button
+              className="fab"
+              title={t.scrollTop}
+              onClick={() => {
+                pin.current = null
+                userMoved.current = true
+                scrollRef.current?.scrollTo({ top: 0 })
+              }}
+            >
+              <ArrowUp />
+            </button>
+          )}
+          {!edge.bottom && (
+            <button
+              className="fab"
+              title={t.scrollBottom}
+              onClick={() => {
+                if (!detail) return
+                writeAnchor(detail.id, null)
+                pinTo('bottom')
+              }}
+            >
+              <ArrowDown />
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="scroll-btns">
-        {!edge.top && (
-          <button
-            className="fab"
-            title={t.scrollTop}
-            onClick={() => {
-              pin.current = null
-              userMoved.current = true
-              scrollRef.current?.scrollTo({ top: 0 })
-            }}
-          >
-            <ArrowUp />
-          </button>
-        )}
-        {!edge.bottom && (
-          <button
-            className="fab"
-            title={t.scrollBottom}
-            onClick={() => {
-              if (!detail) return
-              writeAnchor(detail.id, null)
-              pinTo('bottom')
-            }}
-          >
-            <ArrowDown />
-          </button>
-        )}
-      </div>
+      <Composer />
 
       {lightbox && (
         <div className="lightbox" onClick={() => setLightbox(null)}>
@@ -572,7 +580,11 @@ function UserTurn({
             ))}
           </div>
         )}
-        {turn.text && <div className={`user-text${long && !expanded ? ' clamped' : ''}`}>{turn.text}</div>}
+        {turn.text && (
+          <div className={`user-text${long && !expanded ? ' clamped' : ''}`}>
+            <TextWithPaths text={turn.text} />
+          </div>
+        )}
         {long && (
           <button className="expand-btn" onClick={() => setExpanded((v) => !v)}>
             {expanded ? t.collapse : t.expandAll}

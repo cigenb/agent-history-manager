@@ -464,7 +464,13 @@ export async function grokDescendants(sessionDir: string): Promise<{ id: string;
       const dir = await findGrokSessionDir(id)
       if (!dir) continue
       // Metadata can be stale or point at a top-level conversation; only hidden child sessions belong here.
-      const summary = JSON.parse(await fs.readFile(join(dir, 'summary.json'), 'utf8')) as GrokSummaryFile
+      // An unreadable summary leaves the session out rather than failing the whole walk.
+      let summary: GrokSummaryFile
+      try {
+        summary = JSON.parse(await fs.readFile(join(dir, 'summary.json'), 'utf8')) as GrokSummaryFile
+      } catch {
+        continue
+      }
       if (!CHILD_KINDS.has(summary.session_kind ?? '')) continue
       out.push({ id, dir, parentDir })
       queue.push(dir)

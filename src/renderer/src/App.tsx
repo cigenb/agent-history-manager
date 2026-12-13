@@ -125,7 +125,9 @@ export default function App() {
   const load = useCallback(async (sel: Selection, background = false) => {
     const seq = ++loadSeq.current
     if (!background) setLoadingDetail(true)
-    const d = await window.api.loadSession(sel.projectKey, versionRef.current ?? sel.id)
+    // A read that throws (a database another app is rewriting) shows as an unreadable conversation, not as the
+    // previous one left dimmed.
+    const d = await window.api.loadSession(sel.projectKey, versionRef.current ?? sel.id).catch(() => null)
     if (seq !== loadSeq.current) return
     setDetail(d)
     setLoadingDetail(false)
@@ -264,9 +266,11 @@ export default function App() {
   )
 
   const confirmDelete = useCallback(
-    async (target: DeleteTarget, kinds: DeleteKind[]) => {
+    async (target: DeleteTarget, kinds: DeleteKind[], confirmed: string[]): Promise<boolean> => {
       try {
-        const r = await window.api.runDelete(target, kinds)
+        const r = await window.api.runDelete(target, kinds, confirmed)
+        // Nothing was deleted: the dialog stays open and shows the plan as it is now.
+        if (!r.ok && r.error?.code === 'plan-changed') return false
         setDeleting(null)
         if (!r.ok) setToast(translateError(t, r.error, t.deleteFailed))
         const sel = selectedRef.current
@@ -281,12 +285,13 @@ export default function App() {
           setSelected(null)
           setDetail(null)
         }
-      } catch (e) {
+      } catch {
         setDeleting(null)
-        setToast((e as Error).message)
+        setToast(t.deleteFailed)
       }
       // Refresh either way: a failed run may still have removed some of the files.
       await refresh()
+      return true
     },
     [refresh, t],
   )
@@ -376,6 +381,7 @@ export default function App() {
               const RESIDUE = {
                 claude: { projectKey: 'residue', name: t.claudeResidue, detail: t.claudeResidueHint },
                 codex: { projectKey: 'codex:residue', name: t.codexResidue, detail: t.codexResidueHint },
+                antigravity: { projectKey: 'agy:residue', name: t.agyResidue, detail: t.agyResidueHint },
                 grok: { projectKey: 'grok:residue', name: t.grokResidue, detail: t.grokResidueHint },
               }[source]
               setDeleting({ target: { kind: 'residue', projectKey: RESIDUE.projectKey }, name: RESIDUE.name, detail: RESIDUE.detail })
@@ -427,8 +433,8 @@ export default function App() {
           onDeleteProject={(p) =>
             setDeleting({
               target: { kind: 'project', projectKey: p.key },
-              name: p.name,
-              detail: `${p.path} · ${t.conversations(p.sessions.length)}`,
+              name: p.projectless ? t.noProject : p.name,
+              detail: [p.path, t.conversations(p.sessions.length)].filter(Boolean).join(' · '),
               sessionTitles: p.sessions.map((s) => s.title || t.untitled),
             })
           }

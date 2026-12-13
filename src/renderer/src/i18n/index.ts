@@ -66,5 +66,9 @@ export function translateError(t: Dictionary, error: ActionError | undefined, fa
     case 'grok-failed': return t.errorGrok(error.detail)
     case 'codex-running': return t.errorCodexRunning
     case 'codex-failed': return t.errorCodex(error.detail)
+    case 'agy-running': return t.errorAgyRunning
+    case 'agy-session-open': return t.errorAgyOpen
+    case 'agy-failed': return t.errorAgy(error.detail)
+    case 'plan-changed': return t.planChanged
   }
 }

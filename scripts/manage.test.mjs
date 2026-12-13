@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -22,6 +23,10 @@ let failTrash = null
 let afterGrokDelete = null
 let desktopRunning = false
 let startDesktopOnDelete = false
+let onThreadDelete = null
+let agyDesktopRunning = false
+let agyFailure = null
+const agyCalls = []
 const assertInside = (path) => {
   const rel = relative(home, resolve(path))
   assert.ok(rel && !rel.startsWith('..') && !resolve(path).includes('\\..\\'), path)
@@ -39,7 +44,33 @@ globalThis.deleteTest = {
     },
   },
   execFile(file, args, _options, cb) {
-    if (file === 'powershell.exe') return cb(null, desktopRunning ? 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_test\\Codex.exe' : '', '')
+    if (file === 'powershell.exe') {
+      if (args.at(-1).includes('Antigravity.exe')) return cb(null, agyDesktopRunning ? 'Antigravity.exe|C:\\Apps\\antigravity\\Antigravity.exe|' : '', '')
+      if (args.at(-1).includes('Get-AppxPackage')) return cb(null, '', '')
+      return cb(null, desktopRunning ? 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_test\\Codex.exe' : '', '')
+    }
+    if (/agy(\.exe)?$/i.test(file)) {
+      // `agy --app_data_dir <home> conversations clean -y <id>…`: removes each conversation's database, files and
+      // index rows together with its subagents', and leaves the brain folders.
+      const [, agyHome, , , , ...ids] = args
+      agyCalls.push([agyHome, ...ids])
+      if (agyFailure) return cb({ code: 1 }, '', agyFailure)
+      void (async () => {
+        const base = join(home, '.gemini', agyHome)
+        const index = new DatabaseSync(join(base, 'conversation_summaries.db'))
+        for (const cid of ids) {
+          for (const r of index.prepare('SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?').all(cid)) ids.push(r.conversation_id)
+          index.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(cid)
+          for (const path of [join(base, 'conversations', cid + '.db'), join(base, 'annotations', cid + '.pbtxt')]) {
+            assertInside(path)
+            await rm(path, { force: true })
+          }
+        }
+        index.close()
+        cb(null, `Deleted ${ids.length} conversation(s)`, '')
+      })()
+      return
+    }
     const id = args.at(-1)
     cliCalls.push(id)
     if (id === grokFailure) return cb({ code: 1 }, '', 'delete failed')
@@ -63,7 +94,15 @@ globalThis.deleteTest = {
         if (!m.id) return done()
         if (m.method === 'thread/delete') {
           cliCalls.push(m.params.threadId)
+          onThreadDelete?.()
           if (startDesktopOnDelete) desktopRunning = true
+          if (!rpcFailure) {
+            const gone = [m.params.threadId]
+            for (const id of gone) {
+              for (const r of db.prepare('SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?').all(id)) gone.push(r.child_thread_id)
+              db.prepare('DELETE FROM threads WHERE id = ?').run(id)
+            }
+          }
         }
         queueMicrotask(() => {
           child.stdout.write(JSON.stringify({ id: m.id, ...(rpcFailure && m.method === rpcFailureAt ? { error: { message: rpcFailure } } : { result: {} }) }) + '\n')
@@ -94,10 +133,10 @@ registerHooks({
 })
 
 const { planDelete, runDelete } = await import('../src/main/manage.ts')
-const { loadSession, projectMemoryDir, PROJECTS_DIR, SessionIndex } = await import('../src/main/sessions.ts')
+const { loadSession, memoryRoot, projectMemoryDir, PROJECTS_DIR, SessionIndex } = await import('../src/main/sessions.ts')
 const { SearchIndex } = await import('../src/main/search.ts')
 const { findGrokSessionDir, GrokIndex, loadGrokSession, scanGrokResidue } = await import('../src/main/grok.ts')
-const { CODEX_GLOBAL_STATE, codexThreadsIn, loadCodexSession, scanCodex, scanCodexResidue } = await import('../src/main/codex.ts')
+const { CODEX_GLOBAL_STATE, CODEX_GLOBAL_STATE_DB, codexThreadsIn, loadCodexSession, scanCodex, scanCodexResidue } = await import('../src/main/codex.ts')
 const id = (n) => `01a00000-0000-7000-8000-${String(n).padStart(12, '0')}`
 const version = (id, dir) => ({ id, dir, title: id, lastActivity: 0, promptCount: 1 })
 function project(source, path, versions) {
@@ -126,7 +165,7 @@ async function grokSession(sid, kind, messages = [], dir = 'cwd') {
 }
 let db
 test.beforeEach(async () => {
-  for (const name of ['.claude', '.grok', '.codex', 'claude', 'workspaces', 'appdata']) {
+  for (const name of ['.claude', '.grok', '.codex', '.gemini', 'claude', 'workspaces', 'appdata']) {
     const path = join(home, name)
     assertInside(path)
     await rm(path, { recursive: true, force: true })
@@ -134,8 +173,10 @@ test.beforeEach(async () => {
   }
   trashed.length = cliCalls.length = 0
   rpcFailure = grokFailure = failTrash = null
-  afterGrokDelete = null
-  desktopRunning = startDesktopOnDelete = false
+  afterGrokDelete = onThreadDelete = null
+  desktopRunning = startDesktopOnDelete = agyDesktopRunning = false
+  agyFailure = null
+  agyCalls.length = 0
   rpcFailureAt = 'initialize'
   stdinFailure = false
   db = new DatabaseSync(join(home, '.codex', 'state_5.sqlite'))
@@ -361,7 +402,7 @@ test('Claude residue keeps recent files, active project scratch ids, incomplete 
   await age(join(PROJECTS_DIR, 'orphan'))
   const plan = await planDelete([p], { kind: 'residue', projectKey: 'residue' })
   assert.deepEqual(plan.items.map((x) => [x.path, x.kind]), [[memory, 'memory']])
-  assert.deepEqual(plan.unchecked, ['memory'])
+  assert.deepEqual(plan.unchecked, ['memory', 'cache'])
 })
 
 test('Grok deletes multilevel children across working folders and handles cyclic metadata', async () => {
@@ -398,6 +439,16 @@ test('Codex thread/delete and stdin failures stop cleanup immediately', async ()
   const started = Date.now()
   assert.equal((await runDelete([], { kind: 'residue', projectKey: 'codex:residue' }, ['sessions'])).ok, false)
   assert.ok(Date.now() - started < 2000)
+})
+
+test('Codex thread/delete is timed per request, so a long batch is not cut off', async (t) => {
+  const ids = [1, 2, 3, 4].map(id)
+  for (const thread of ids) await put(join(home, '.codex', 'sessions', `rollout-2026-01-01-${thread}.jsonl`))
+  await age(join(home, '.codex'))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  onThreadDelete = () => t.mock.timers.tick(50_000)
+  assert.equal((await runDelete([], { kind: 'residue', projectKey: 'codex:residue' }, ['sessions'])).ok, true)
+  assert.deepEqual([...cliCalls].sort(), ids)
 })
 
 test('Codex workspace ownership compares slash variants and ignores malformed output mappings', async () => {
@@ -687,7 +738,7 @@ test('Codex answer-only and empty indexed threads have search and deletion entri
   assert.equal(p.sessions.length, 2)
   const s = p.sessions.find((s) => s.id === id(1))
   assert.equal(s.headless, false)
-  assert.equal(loadCodexSession(p, s).turns[0].text, 'Standalone Codex report')
+  assert.equal((await loadCodexSession(p, s)).turns[0].text, 'Standalone Codex report')
   const search = new SearchIndex()
   assert.equal((await search.search(projects, 'Standalone Codex report', false, 'codex')).results[0].id, id(1))
   for (const n of [1, 2]) {
@@ -774,4 +825,413 @@ for (const residue of [false, true]) test(`Codex ${residue ? 'residue' : 'sessio
   assert.equal((await runDelete(projects, target, ['sessions', 'cache', 'artifacts', 'output'])).error?.code, 'codex-running')
   assert.equal(await readFile(CODEX_GLOBAL_STATE, 'utf8'), before)
   assert.deepEqual(trashed, [])
+})
+
+test('Codex residue and deletion prune .codex-global-state.sqlite atomically while keeping deleted markers', async () => {
+  const owner = 'c'.repeat(64)
+  const deleted = id(1)
+  const keep = id(2)
+  const ws = join(home, 'workspaces', '2026-01-02', 'co')
+  await put(join(ws, 'outputs', 'out.txt'))
+  await age(join(home, 'workspaces'))
+  db.prepare('INSERT INTO threads VALUES (?, ?, 1, 1, ?, ?, ?, NULL, 0)').run(keep, 'rk', 'vscode', home, 'Keep')
+
+  const sdb = new DatabaseSync(CODEX_GLOBAL_STATE_DB)
+  sdb.exec('CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID;')
+  const ins = sdb.prepare('INSERT INTO settings VALUES (?, ?, ?)')
+  ins.run('global', 'projectless-thread-ids', JSON.stringify([deleted, keep]))
+  ins.run('global', `electron-owner-value:thread-projectless-output-directories:${owner}`, JSON.stringify({ [deleted]: join(ws, 'outputs') }))
+  ins.run('atom', 'prompt-history', JSON.stringify({ [deleted]: ['old'], [keep]: ['cur'] }))
+  ins.run(`electron-owner-atoms:${owner}`, `codex-writing-block-deleted-thread-v1:${deleted}`, 'true')
+  ins.run(`electron-owner-atoms:${owner}`, `thread-reference-capability:${deleted}`, '"v1"')
+  sdb.close()
+
+  const target = { kind: 'residue', projectKey: 'codex:residue' }
+  const plan = await planDelete([], target)
+  assert.deepEqual(plan.items.map((x) => [x.path, x.kind]), [
+    [CODEX_GLOBAL_STATE_DB, 'cache'],
+    [ws, 'output'],
+  ])
+  assert.equal((await runDelete([], target, ['cache', 'output'])).ok, true)
+  assert.deepEqual(trashed, [ws])
+
+  const check = new DatabaseSync(CODEX_GLOBAL_STATE_DB, { readOnly: true })
+  let rows
+  try {
+    rows = Object.fromEntries(check.prepare("SELECT scope || ':' || key AS k, value FROM settings").all().map((r) => [r.k, JSON.parse(r.value)]))
+  } finally {
+    check.close()
+  }
+  assert.deepEqual(rows['global:projectless-thread-ids'], [keep])
+  assert.deepEqual(rows[`global:electron-owner-value:thread-projectless-output-directories:${owner}`], {})
+  assert.deepEqual(rows['atom:prompt-history'], { [keep]: ['cur'] })
+  assert.equal(rows[`electron-owner-atoms:${owner}:codex-writing-block-deleted-thread-v1:${deleted}`], true)
+  assert.equal(rows[`electron-owner-atoms:${owner}:thread-reference-capability:${deleted}`], undefined)
+  assert.deepEqual((await scanCodexResidue()).stateIds, [])
+
+  const { readdir } = await import('node:fs/promises')
+  const backups = await readdir(join(home, 'appdata', 'codex-backups'))
+  assert.ok(existsSync(join(home, 'appdata', 'codex-backups', backups[0], '.codex-global-state.sqlite')))
+})
+
+// ---- Antigravity ----------------------------------------------------------------
+
+const agyDir = (...rest) => join(home, '.gemini', ...rest)
+const agyStorage = () => join(home, 'appdata', 'Antigravity', 'app_storage.json')
+const layoutKey = (cid) => `antigravity-multi-conversation-layout-v3-${cid}`
+/** Conversations of one data folder: `[id, parent id, running]`, each with a database, a brain folder and an index row. */
+async function agyHome(name, rows) {
+  await mkdir(agyDir(name), { recursive: true })
+  const index = new DatabaseSync(agyDir(name, 'conversation_summaries.db'))
+  index.exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, step_count integer, last_modified_time datetime,
+    workspace_uris text, status text, project_id text, agent_name text, parent_conversation_id text, killed numeric, not_fully_idle numeric)`)
+  for (const [cid, parent = '', running = false, stored = true] of rows) {
+    index.prepare(`INSERT INTO conversation_summaries VALUES (?, 'Fixture', 1, '2026-01-02 03:04:05+00:00', '[]', 'CASCADE_RUN_STATUS_IDLE', '', '', ?, 0, ?)`).run(cid, parent, running ? 1 : 0)
+    if (!stored) continue
+    await put(agyDir(name, 'conversations', cid + '.db'))
+    await put(agyDir(name, 'brain', cid, 'scratch', 'notes.md'))
+  }
+  index.close()
+}
+const agyProject = (name, ids) => {
+  const p = project('agy', `${name}:fixture`, ids.map((cid) => version(cid, name)))
+  p.source = 'antigravity'
+  return p
+}
+
+test('Antigravity deletion runs the CLI for the conversation, then recycles the folders of what it removed', async () => {
+  await agyHome('antigravity', [[id(1)], [id(2), id(1)], [id(3)]])
+  await put(agyDir('antigravity', 'annotations', id(1) + '.pbtxt'))
+  await mkdir(agyDir('antigravity', 'worktrees', id(1)), { recursive: true })
+  await put(agyDir('antigravity', 'worktrees', id(2), 'repo', 'file.txt'))
+  await put(agyStorage(), JSON.stringify({ [layoutKey(id(1))]: '{}', [layoutKey(id(3))]: '{}', zoomLevel: '0' }))
+  const p = agyProject('antigravity', [id(1), id(3)])
+  const target = { kind: 'session', projectKey: p.key, id: id(1) }
+  const plan = await planDelete([p], target)
+  assert.equal(plan.mode, 'agy')
+  assert.equal(plan.blocked, undefined)
+  assert.deepEqual(
+    plan.items.map((x) => [x.path, x.kind]),
+    [
+      [agyDir('antigravity', 'conversations', id(1) + '.db'), 'sessions'],
+      [agyDir('antigravity', 'annotations', id(1) + '.pbtxt'), 'sessions'],
+      [agyDir('antigravity', 'brain', id(1)), 'artifacts'],
+      [agyDir('antigravity', 'conversations', id(2) + '.db'), 'sessions'],
+      [agyDir('antigravity', 'brain', id(2)), 'artifacts'],
+      [agyStorage(), 'cache'],
+    ],
+  )
+  const before = await readFile(agyStorage(), 'utf8')
+  assert.equal((await runDelete([p], target, ['sessions', 'artifacts', 'cache'], plan.items.map((x) => x.path))).ok, true)
+  assert.deepEqual(agyCalls, [['antigravity', id(1)]])
+  assert.deepEqual(new Set(trashed), new Set([agyDir('antigravity', 'brain', id(1)), agyDir('antigravity', 'brain', id(2))]))
+  assert.ok(existsSync(agyDir('antigravity', 'brain', id(3))))
+  assert.ok(existsSync(agyDir('antigravity', 'conversations', id(3) + '.db')))
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(agyStorage(), 'utf8'))), [layoutKey(id(3)), 'zoomLevel'])
+  const [backup] = await readdir(join(home, 'appdata', 'agy-backups'))
+  assert.equal(await readFile(join(home, 'appdata', 'agy-backups', backup, 'app_storage.json'), 'utf8'), before)
+  // An emptied worktree folder goes; one with files is a git worktree of the user's repository and stays.
+  assert.ok(!existsSync(agyDir('antigravity', 'worktrees', id(1))))
+  assert.ok(existsSync(agyDir('antigravity', 'worktrees', id(2), 'repo', 'file.txt')))
+})
+
+test('Antigravity refuses deletion while Desktop runs or the agent works on a subagent conversation', async () => {
+  await agyHome('antigravity', [[id(1)], [id(2), id(1), true]])
+  await agyHome('wrapper', [[id(5)]])
+  const desktop = agyProject('antigravity', [id(1)])
+  const wrapper = agyProject('wrapper', [id(5)])
+  assert.equal((await runDelete([desktop], { kind: 'project', projectKey: desktop.key }, ['sessions', 'artifacts'])).error.code, 'agy-session-open')
+  agyDesktopRunning = true
+  assert.equal((await planDelete([desktop], { kind: 'project', projectKey: desktop.key })).blocked.code, 'agy-running')
+  // Desktop does not hold another data folder's conversations.
+  assert.equal((await runDelete([wrapper], { kind: 'project', projectKey: wrapper.key }, ['sessions', 'artifacts'])).ok, true)
+  assert.deepEqual(agyCalls, [['wrapper', id(5)]])
+  assert.deepEqual(trashed, [agyDir('wrapper', 'brain', id(5))])
+})
+
+test('Antigravity keeps every folder when the CLI fails, and the artifact folder when it is deselected', async () => {
+  await agyHome('antigravity', [[id(1)], [id(2)]])
+  const p = agyProject('antigravity', [id(1), id(2)])
+  agyFailure = 'presence lock held'
+  const failed = await runDelete([p], { kind: 'session', projectKey: p.key, id: id(1) }, ['sessions', 'artifacts'])
+  assert.deepEqual(failed.error, { code: 'agy-failed', detail: 'presence lock held' })
+  assert.deepEqual(trashed, [])
+  agyFailure = null
+  // Without the conversation records nothing is removed: the folder belongs to a conversation that stays.
+  assert.equal((await runDelete([p], { kind: 'session', projectKey: p.key, id: id(1) }, ['artifacts'])).ok, true)
+  assert.equal(agyCalls.length, 1)
+  assert.equal((await runDelete([p], { kind: 'session', projectKey: p.key, id: id(2) }, ['sessions'])).ok, true)
+  assert.deepEqual(trashed, [])
+  assert.ok(existsSync(agyDir('antigravity', 'brain', id(2))))
+  assert.ok(!existsSync(agyDir('antigravity', 'conversations', id(2) + '.db')))
+})
+
+test('Antigravity residue finds orphan subagents, folders without a conversation and stale UI entries, and skips recent ones', async () => {
+  // id(2) lost its parent id(1); id(3) is listed; id(7) and id(8) only left folders behind.
+  await agyHome('antigravity', [[id(1), '', false, false], [id(2), id(1)], [id(3)]])
+  await put(agyDir('antigravity', 'brain', id(7), 'old.md'))
+  await put(agyDir('antigravity', 'annotations', id(7) + '.pbtxt'))
+  await put(agyDir('antigravity', 'brain', 'tempmediaStorage', 'shared.bin'))
+  await age(agyDir('antigravity'))
+  await put(agyDir('antigravity', 'brain', id(8), 'recent.md'))
+  await put(agyStorage(), JSON.stringify({ [layoutKey(id(3))]: '{}', [layoutKey(id(9))]: '{}' }))
+  const target = { kind: 'residue', projectKey: 'agy:residue' }
+  const plan = await planDelete([], target)
+  assert.deepEqual(
+    plan.items.map((x) => [x.path, x.kind]).sort(),
+    [
+      [agyDir('antigravity', 'annotations', id(7) + '.pbtxt'), 'cache'],
+      [agyDir('antigravity', 'brain', id(2)), 'artifacts'],
+      [agyDir('antigravity', 'brain', id(7)), 'artifacts'],
+      [agyDir('antigravity', 'conversations', id(2) + '.db'), 'sessions'],
+      [agyStorage(), 'cache'],
+    ].sort(),
+  )
+  assert.equal((await runDelete([], target, ['sessions', 'artifacts', 'cache'])).ok, true)
+  assert.deepEqual(agyCalls, [['antigravity', id(2)]])
+  assert.deepEqual(
+    new Set(trashed),
+    new Set([agyDir('antigravity', 'brain', id(2)), agyDir('antigravity', 'brain', id(7)), agyDir('antigravity', 'annotations', id(7) + '.pbtxt')]),
+  )
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(agyStorage(), 'utf8'))), [layoutKey(id(3))])
+  assert.ok(existsSync(agyDir('antigravity', 'brain', id(8), 'recent.md')))
+  assert.ok(existsSync(agyDir('antigravity', 'brain', 'tempmediaStorage', 'shared.bin')))
+  assert.deepEqual((await planDelete([], target)).items, [])
+})
+
+// ---- Claude Code: paths that must and must not go --------------------------------------
+
+const tempHash = (dir) => createHash('sha256').update(dir.toLowerCase()).digest('hex').slice(0, 16)
+
+test('Claude deletion finds the hashed temporary workspace, and residue leaves an open project alone under its hash', async () => {
+  const v = version(id(1), 'D--Work-App')
+  const p = project('claude', 'D:\\Work\\App', [v])
+  const hashed = join(home, 'claude', tempHash(v.dir))
+  await put(join(PROJECTS_DIR, v.dir, v.id + '.jsonl'))
+  await put(join(hashed, v.id, 'scratchpad', 'notes.txt'))
+  await put(join(home, '.claude', 'tasks', v.id, '1.json'))
+  const plan = await planDelete([p], { kind: 'session', projectKey: p.key, id: v.id })
+  assert.deepEqual(plan.items.filter((x) => x.kind === 'temp').map((x) => x.path), [join(hashed, v.id)])
+  assert.ok(plan.items.some((x) => x.path === join(home, '.claude', 'tasks', v.id)))
+
+  // A session of this project is open; its temporary folder may use another id than its transcript.
+  await put(join(hashed, id(2), 'tasks', 'out.txt'))
+  await age(hashed)
+  await put(join(home, '.claude', 'sessions', process.pid + '.json'), JSON.stringify({ pid: process.pid, sessionId: v.id }))
+  assert.deepEqual((await planDelete([p], { kind: 'residue', projectKey: 'residue' })).items, [])
+})
+
+test('Claude never derives folders from a session file that is not named after a session id', async () => {
+  const dir = 'D--Work-App'
+  await put(join(PROJECTS_DIR, dir, 'memory.jsonl'))
+  await put(join(PROJECTS_DIR, dir, 'memory', 'MEMORY.md'))
+  const odd = project('claude', 'D:\\Work\\App', [version('memory', dir), version('.', dir), version('..', dir)])
+  const plan = await planDelete([odd], { kind: 'project', projectKey: odd.key })
+  assert.deepEqual(plan.items.filter((x) => x.kind !== 'memory').map((x) => x.path), [join(PROJECTS_DIR, dir, 'memory.jsonl')])
+})
+
+test('Claude residue lists only what Claude Code puts in a project folder, and keeps memory a live session wrote', async () => {
+  const dir = join(PROJECTS_DIR, 'orphan')
+  await put(join(dir, id(5) + '.jsonl.pre-import'))
+  await put(join(dir, 'notes.txt'))
+  await put(join(dir, id(6), 'subagents', 'agent-1.jsonl'))
+  await put(join(dir, 'memory', 'fact.md'), `---\nname: fact\nmetadata:\n  originSessionId: ${id(1)}\n---\nbody`)
+  await put(join(PROJECTS_DIR, 'elsewhere', id(1) + '.jsonl'), '{"type":"assistant"}\n')
+  await age(PROJECTS_DIR)
+  const p = project('claude', 'C:\\elsewhere', [version(id(1), 'elsewhere')])
+  const plan = await planDelete([p], { kind: 'residue', projectKey: 'residue' })
+  assert.deepEqual(plan.items.map((x) => [x.path, x.kind]), [[join(dir, id(6)), 'artifacts']])
+})
+
+test('Claude residue cleanup keeps shared folders and never removes a junction it emptied', async () => {
+  const real = join(home, 'workspaces', 'real-history')
+  await put(join(real, id(7), 'backup'))
+  await mkdir(join(home, '.claude'), { recursive: true })
+  await symlink(real, join(home, '.claude', 'file-history'), 'junction')
+  await put(join(home, '.claude', 'session-env', id(8), 'env'))
+  await age(real)
+  await age(join(home, '.claude', 'session-env'))
+  assert.equal((await runDelete([], { kind: 'residue', projectKey: 'residue' }, ['history', 'artifacts'])).ok, true)
+  assert.equal(trashed.length, 2)
+  assert.ok(existsSync(join(home, '.claude', 'file-history')))
+  assert.ok(existsSync(join(home, '.claude', 'session-env')))
+})
+
+test('a deletion whose plan grew since it was confirmed is refused', async () => {
+  const v1 = version(id(1), 'a')
+  const p = project('claude', 'C:\\example', [v1])
+  await put(join(PROJECTS_DIR, 'a', id(1) + '.jsonl'))
+  const target = { kind: 'session', projectKey: p.key, id: id(1) }
+  const confirmed = (await planDelete([p], target)).items.map((x) => x.path)
+  // The conversation gained a version after the dialog was shown.
+  p.sessions[0].versions.push(version(id(2), 'a'))
+  await put(join(PROJECTS_DIR, 'a', id(2) + '.jsonl'))
+  assert.deepEqual((await runDelete([p], target, ['sessions'], confirmed)).error, { code: 'plan-changed' })
+  assert.deepEqual(trashed, [])
+  assert.equal((await runDelete([p], target, ['sessions'], [...confirmed, join(PROJECTS_DIR, 'a', id(2) + '.jsonl')])).ok, true)
+  assert.equal(trashed.length, 2)
+})
+
+test('Claude prompt history loses the deleted session by its id field, with a backup, while no session is open', async () => {
+  const history = join(home, '.claude', 'history.jsonl')
+  const line = (sessionId, display, hash) => JSON.stringify({ display, sessionId, project: 'C:\\example', pastedContents: hash ? { 1: { contentHash: hash } } : {} })
+  const keep = line(id(2), `mentions ${id(1)}`, 'bbbb')
+  const original = [line(id(1), 'first', 'aaaa'), keep, line(id(1), 'again', 'bbbb'), ''].join('\n')
+  await put(history, original)
+  await put(join(home, '.claude', 'paste-cache', 'aaaa.txt'))
+  await put(join(home, '.claude', 'paste-cache', 'bbbb.txt'))
+  await put(join(PROJECTS_DIR, 'a', id(1) + '.jsonl'))
+  const p = project('claude', 'C:\\example', [version(id(1), 'a')])
+  const target = { kind: 'session', projectKey: p.key, id: id(1) }
+
+  // Another session is open: it appends to the history, so the file is not touched.
+  await put(join(home, '.claude', 'sessions', process.pid + '.json'), JSON.stringify({ pid: process.pid, sessionId: id(9) }))
+  assert.ok(!(await planDelete([p], target)).items.some((x) => x.kind === 'cache'))
+  await rm(join(home, '.claude', 'sessions'), { recursive: true })
+
+  // The pasted text only the deleted prompts refer to is part of what the dialog shows.
+  assert.deepEqual((await planDelete([p], target)).items.filter((x) => x.kind === 'cache').map((x) => x.path), [history, join(home, '.claude', 'paste-cache', 'aaaa.txt')])
+  assert.equal((await runDelete([p], target, ['sessions', 'cache'])).ok, true)
+  assert.equal(await readFile(history, 'utf8'), keep + '\n')
+  const [backup] = await readdir(join(home, 'appdata', 'claude-backups'))
+  assert.equal(await readFile(join(home, 'appdata', 'claude-backups', backup, 'history.jsonl'), 'utf8'), original)
+  // Pasted text still referenced by a remaining prompt stays.
+  assert.ok(trashed.includes(join(home, '.claude', 'paste-cache', 'aaaa.txt')))
+  assert.ok(existsSync(join(home, '.claude', 'paste-cache', 'bbbb.txt')))
+})
+
+// ---- Codex: threads the index links in other ways ----------------------------------------
+
+test('Codex keeps the working folder of a thread that was filed under a project', async () => {
+  const workspace = join(home, 'workspaces', '2026-01-01', 'filed')
+  await put(join(workspace, 'outputs', 'result.txt'))
+  const rollout = join(home, '.codex', 'sessions', `rollout-2026-01-01-${id(1)}.jsonl`)
+  await put(rollout)
+  db.prepare('INSERT INTO threads VALUES (?, ?, 1, 1, ?, ?, ?, NULL, 0)').run(id(1), rollout, 'vscode', workspace, 'Fixture')
+  await put(CODEX_GLOBAL_STATE, JSON.stringify({
+    'thread-projectless-output-directories': { [id(1)]: join(workspace, 'outputs') },
+    'thread-project-assignments': { [id(1)]: { projectId: 'project', projectKind: 'local' } },
+    'local-projects': { project: { id: 'project', rootPaths: [join(home, 'workspaces', 'elsewhere')] } },
+  }))
+  const p = project('codex', 'fixture', [version(id(1), '')])
+  const plan = await planDelete([p], { kind: 'project', projectKey: p.key })
+  assert.ok(!plan.items.some((x) => x.kind === 'output'))
+  assert.equal((await runDelete([p], { kind: 'project', projectKey: p.key }, ['sessions', 'artifacts', 'output'])).ok, true)
+  assert.ok(existsSync(join(workspace, 'outputs', 'result.txt')))
+})
+
+test('Codex deletes a thread with its review threads, forks before the thread they continue, and lists orphaned reviews as residue', async () => {
+  const sessions = join(home, '.codex', 'sessions')
+  const meta = (payload) => JSON.stringify({ type: 'session_meta', payload }) + '\n'
+  // Rollout metadata is cached by path, so these files have names no other test uses.
+  const rollout = async (tid, payload = {}) => {
+    const path = join(sessions, `rollout-2026-03-03-${tid}.jsonl`)
+    await put(path, meta(payload))
+    return path
+  }
+  const add = (tid, path, source = 'vscode') => db.prepare('INSERT INTO threads VALUES (?, ?, 1, 1, ?, ?, ?, NULL, 0)').run(tid, path, source, home, 'Fixture')
+  const guardian = '{"subagent":{"other":"guardian"}}'
+  add(id(1), await rollout(id(1)))
+  // A fork of thread 1, and reviews of thread 1 and of a thread that no longer exists.
+  add(id(2), await rollout(id(2), { history_base: { thread_id: id(1), end_ordinal_exclusive: 5 } }))
+  add(id(3), await rollout(id(3), { parent_thread_id: id(1) }), guardian)
+  add(id(4), await rollout(id(4), { parent_thread_id: id(9) }), guardian)
+  add(id(5), await rollout(id(5)))
+  await age(sessions)
+
+  const residue = await planDelete([], { kind: 'residue', projectKey: 'codex:residue' })
+  assert.deepEqual(residue.items.map((x) => x.path), [join(sessions, `rollout-2026-03-03-${id(4)}.jsonl`)])
+
+  const p = project('codex', 'fixture', [version(id(1), ''), version(id(2), ''), version(id(5), '')])
+  assert.equal((await runDelete([p], { kind: 'project', projectKey: p.key }, ['sessions'])).ok, true)
+  // The fork goes first; the review of thread 1 follows once the threads are gone; the other review stays.
+  assert.deepEqual(cliCalls, [id(2), id(1), id(5), id(3)])
+  assert.deepEqual(db.prepare('SELECT id FROM threads').all().map((r) => r.id), [id(4)])
+})
+
+test('Claude memory belongs to the repository: sessions started in its subfolders share it, and deleting one of them keeps it', async () => {
+  const repo = join(home, 'workspaces', 'repo')
+  const sub = join(repo, 'packages', 'app')
+  await put(join(repo, '.git', 'HEAD'))
+  await put(join(sub, 'index.js'))
+  // A worktree's `.git` is a file that points into the main repository.
+  const worktree = join(home, 'workspaces', 'wt')
+  await put(join(worktree, '.git'), `gitdir: ${join(repo, '.git', 'worktrees', 'wt')}\n`)
+  await put(join(home, 'workspaces', 'plain', 'a.txt'))
+  assert.equal(memoryRoot(sub), repo)
+  assert.equal(memoryRoot(worktree), repo)
+  assert.equal(memoryRoot(join(home, 'workspaces', 'plain')), join(home, 'workspaces', 'plain'))
+  // A folder that no longer exists is not looked up in whatever repository now surrounds its path.
+  assert.equal(memoryRoot(join(repo, 'removed', 'deep')), join(repo, 'removed', 'deep'))
+  assert.equal(projectMemoryDir(sub), projectMemoryDir(repo))
+
+  const root = project('claude', repo, [version(id(1), 'root')])
+  const child = project('claude', sub, [version(id(2), 'child')])
+  await put(join(PROJECTS_DIR, 'root', id(1) + '.jsonl'))
+  await put(join(PROJECTS_DIR, 'child', id(2) + '.jsonl'))
+  await put(join(projectMemoryDir(repo), 'MEMORY.md'))
+  for (const p of [root, child]) {
+    assert.ok(!(await planDelete([root, child], { kind: 'project', projectKey: p.key })).items.some((x) => x.kind === 'memory'), p.path)
+  }
+  assert.deepEqual((await planDelete([root], { kind: 'project', projectKey: root.key })).items.filter((x) => x.kind === 'memory').map((x) => x.path), [projectMemoryDir(repo)])
+})
+
+test('Antigravity keeps the folder of a conversation the CLI did not delete, however it is stored', async () => {
+  // An orphan subagent that `agy conversations compact` keeps under another extension.
+  await agyHome('antigravity', [[id(1), '', false, false], [id(2), id(1)]])
+  await rm(agyDir('antigravity', 'conversations', id(2) + '.db'))
+  await put(agyDir('antigravity', 'conversations', id(2) + '.db.zst'))
+  await age(agyDir('antigravity'))
+  agyFailure = 'cannot open compacted conversation'
+  const r = await runDelete([], { kind: 'residue', projectKey: 'agy:residue' }, ['sessions', 'artifacts', 'cache'])
+  assert.equal(r.error.code, 'agy-failed')
+  assert.deepEqual(trashed, [])
+  assert.ok(existsSync(agyDir('antigravity', 'brain', id(2))))
+})
+
+test('Antigravity residue leaves a recently written conversation, a running one and a linked folder alone', async () => {
+  // id(2): orphan with a fresh write-ahead log. id(4): no file, but the index says it is being worked on.
+  await agyHome('antigravity', [[id(1), '', false, false], [id(2), id(1)], [id(4), '', true, false]])
+  await put(agyDir('antigravity', 'brain', id(4), 'old.md'))
+  await put(agyDir('antigravity', 'brain', id(7), 'old.md'))
+  await age(agyDir('antigravity'))
+  await put(agyDir('antigravity', 'conversations', id(2) + '.db-wal'))
+  // Another data folder whose `brain` is a junction into Desktop's.
+  await agyHome('wrapper', [])
+  await symlink(agyDir('antigravity', 'brain'), agyDir('wrapper', 'brain'), 'junction')
+  const plan = await planDelete([], { kind: 'residue', projectKey: 'agy:residue' })
+  assert.deepEqual(plan.items.map((x) => x.path), [agyDir('antigravity', 'brain', id(7))])
+})
+
+test('Claude residue keeps the hashed temporary folder of an empty transcript while its project has a session open', async () => {
+  const dir = 'D--Work-App'
+  await put(join(PROJECTS_DIR, dir, id(1) + '.jsonl'), '{"type":"assistant"}\n')
+  await put(join(PROJECTS_DIR, dir, id(2) + '.jsonl'), '')
+  await put(join(home, 'claude', tempHash(dir), id(2), 'tasks', 'out.txt'))
+  await age(join(PROJECTS_DIR, dir))
+  await age(join(home, 'claude'))
+  await put(join(home, '.claude', 'sessions', process.pid + '.json'), JSON.stringify({ pid: process.pid, sessionId: id(1) }))
+  const p = project('claude', 'D:\\Work\\App', [version(id(1), dir)])
+  const plan = await planDelete([p], { kind: 'residue', projectKey: 'residue' })
+  assert.deepEqual(plan.items.map((x) => [x.path, x.kind]), [[join(PROJECTS_DIR, dir, id(2) + '.jsonl'), 'sessions']])
+})
+
+test('Codex keeps an orphaned review thread that an indexed thread still hangs from, and fails when the index is unreadable', async () => {
+  const sessions = join(home, '.codex', 'sessions')
+  const path = join(sessions, `rollout-2026-04-04-${id(4)}.jsonl`)
+  await put(path, JSON.stringify({ type: 'session_meta', payload: { parent_thread_id: id(9) } }) + '\n')
+  db.prepare('INSERT INTO threads VALUES (?, ?, 1, 1, ?, ?, ?, NULL, 0)').run(id(4), path, '{"subagent":{"other":"guardian"}}', home, 'Review')
+  db.prepare('INSERT INTO threads VALUES (?, ?, 1, 1, ?, ?, ?, NULL, 0)').run(id(5), 'r5', '{"subagent":{}}', home, 'Child')
+  db.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?, ?)').run(id(4), id(5), 'done')
+  await age(sessions)
+  assert.deepEqual((await scanCodexResidue()).reviews, [])
+
+  // The index goes away between listing and deleting: nothing is assumed deleted.
+  const p = project('codex', 'fixture', [version(id(4), '')])
+  db.close()
+  await rm(join(home, '.codex', 'state_5.sqlite'))
+  const r = await runDelete([p], { kind: 'session', projectKey: p.key, id: id(4) }, ['sessions'])
+  assert.equal(r.error.code, 'codex-failed')
+  assert.deepEqual(cliCalls, [])
+  db = new DatabaseSync(join(home, '.codex', 'state_5.sqlite'))
 })
