@@ -660,6 +660,57 @@ test('Claude lists command-only and answer-only sessions in the secondary view, 
   assert.deepEqual(residue.items.map((x) => x.path), [join(PROJECTS_DIR, 'project', id(4) + '.jsonl')])
 })
 
+test('Claude lists a /branch fork apart from its parent, and deleting either leaves the other', async () => {
+  const prompt = (uuid, content, body = {}) => claudeRow('user', { uuid, origin: { kind: 'human' }, message: { content }, ...body })
+  const forked = { forkedFrom: { sessionId: id(1), messageUuid: 'p1' } }
+  const parent = await claudeSession(1, [prompt('p1', 'Opening question about storage'), claudeAnswer('First answer'), prompt('p2', 'Second question')])
+  // A Claude Desktop copy keeps the uuids unmarked and stays a version of the parent.
+  await claudeSession(3, [prompt('p1', 'Opening question about storage')])
+  const fork = await claudeSession(2, [
+    prompt('p1', 'Opening question about storage', forked),
+    claudeAnswer('First answer'),
+    prompt('p2', 'Second question', forked),
+    prompt('p3', 'Question asked only in the branch'),
+  ])
+  for (const n of [1, 2, 3]) await put(join(home, '.claude', 'file-history', id(n), 'backup'))
+  const scan = () => new SessionIndex(join(home, 'appdata', 'claude-cache.json')).scan()
+  const families = (ps) => ps[0].sessions.map((s) => s.versions.map((v) => v.id).sort()).sort()
+  const projects = await scan()
+  assert.deepEqual(families(projects), [[id(1), id(3)], [id(2)]])
+  const p = projects[0]
+
+  assert.equal((await runDelete(projects, { kind: 'session', projectKey: p.key, id: id(2) }, ['sessions', 'artifacts', 'history'])).ok, true)
+  assert.ok(!existsSync(fork))
+  assert.ok(existsSync(parent))
+  assert.ok(existsSync(join(home, '.claude', 'file-history', id(1), 'backup')))
+
+  await claudeSession(2, [prompt('p1', 'Opening question about storage', forked), prompt('p3', 'Question asked only in the branch')])
+  const again = await scan()
+  assert.equal((await runDelete(again, { kind: 'session', projectKey: p.key, id: id(1) }, ['sessions', 'artifacts', 'history'])).ok, true)
+  assert.ok(!existsSync(parent))
+  assert.ok(existsSync(fork))
+  assert.deepEqual(families(await scan()), [[id(2)]])
+})
+
+test('Claude keeps a fork apart when it copied only commands and repeats the next prompt', async () => {
+  const forked = { forkedFrom: { sessionId: id(1), messageUuid: 'c1' } }
+  const next = (uuid) => claudeRow('user', { uuid, origin: { kind: 'human' }, message: { content: 'The same follow-up question' } })
+  await claudeSession(1, [claudeCommand('/model'), next('q1')])
+  await claudeSession(2, [{ ...claudeCommand('/model'), ...forked }, next('q2')])
+  // A resubmission whose tool input happens to hold the same key is not a fork.
+  await claudeSession(3, [next('q3'), claudeRow('assistant', { message: { content: [{ type: 'tool_use', name: 'mcp__x__y', input: forked }] } })])
+  const [p] = await new SessionIndex(join(home, 'appdata', 'claude-cache.json')).scan()
+  assert.deepEqual(p.sessions.map((s) => s.versions.map((v) => v.id).sort()).sort(), [[id(1), id(3)], [id(2)]])
+
+  // One fork stored in two project folders, only one copy with a prompt of its own, is still one conversation.
+  const inherited = { ...next('q1'), ...forked }
+  await claudeSession(4, [inherited])
+  await put(join(PROJECTS_DIR, 'other', id(4) + '.jsonl'), [inherited, next('q4')].map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const [again] = await new SessionIndex(join(home, 'appdata', 'claude-cache.json')).scan()
+  const fork = again.sessions.filter((s) => s.versions.some((v) => v.id === id(4)))
+  assert.deepEqual(fork.map((s) => s.versions.map((v) => v.dir).sort()), [['other', 'project']])
+})
+
 test('Claude command sessions can be loaded, searched and deleted through the existing APIs', async () => {
   const file = await claudeSession(1, [claudeCommand('/doctor'), claudeAnswer('Configuration checked')])
   const projects = await new SessionIndex(join(home, 'appdata', 'claude-cache.json')).scan()

@@ -20,8 +20,9 @@ export interface SessionVersion {
 
 /**
  * One conversation as shown in the list. Claude Desktop copies the history into a new file when a conversation is
- * resumed, rewound or forked, so a conversation can span several files (`versions`, newest first). The fields
- * inherited from SessionVersion describe the primary file: the one with the most prompts.
+ * resumed or rewound, so a conversation can span several files (`versions`, newest first). The fields inherited
+ * from SessionVersion describe the primary file: the one with the most prompts. A Claude fork (`/branch`) marks its
+ * copied history and is listed as a conversation of its own.
  */
 export interface SessionSummary extends SessionVersion {
   projectKey: string

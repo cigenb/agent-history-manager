@@ -70,7 +70,7 @@ async function countMemories(path: string): Promise<number> {
   }
 }
 
-const CACHE_VERSION = 6
+const CACHE_VERSION = 7
 
 /** Per-file scan state; persisted so later scans only read bytes appended since `offset`. */
 interface FileIndex {
@@ -88,8 +88,11 @@ interface FileIndex {
   firstPromptTs?: number
   lastTs: number
   promptCount: number
-  /** uuids of human prompts; files sharing any of them are copies of the same conversation */
+  /** uuids of human prompts; files sharing any of them are copies of the same conversation. Prompts copied by a
+   * fork are left out. */
   promptUuids: string[]
+  /** Started by `/branch`: its copied history carries `forkedFrom` */
+  forked?: boolean
   entrypoint?: string
 }
 
@@ -108,6 +111,7 @@ const B_CUSTOM_TITLE = Buffer.from('"type":"custom-title"')
 const B_AI_TITLE = Buffer.from('"type":"ai-title"')
 const B_TIMESTAMP = Buffer.from('"timestamp":"')
 const B_CWD = Buffer.from('"cwd":"')
+const B_FORKED_FROM = Buffer.from('"forkedFrom":{')
 export const B_SIDECHAIN = Buffer.from('"isSidechain":true')
 export const B_TEXT_BLOCK = Buffer.from('"type":"text"')
 const B_TOOL_USE = Buffer.from('"type":"tool_use"')
@@ -203,6 +207,8 @@ export interface RawRecord {
   origin?: { kind?: string; from?: string } | null
   timestamp?: string
   cwd?: string
+  /** On history a fork copied from its parent session */
+  forkedFrom?: { sessionId?: string } | null
   customTitle?: string
   aiTitle?: string
   /** Set on system records, e.g. local slash commands */
@@ -313,6 +319,15 @@ async function indexFile(file: string, prev: FileIndex | undefined, size: number
       return
     }
     if (line.includes(B_SIDECHAIN)) return
+    // Copied history may hold only commands and answers, so the marker is checked on every record. Tool inputs and
+    // results can carry a nested key of the same name; only the top-level field counts.
+    if (!idx.forked && line.includes(B_FORKED_FROM)) {
+      try {
+        if ((JSON.parse(line.toString('utf8')) as RawRecord).forkedFrom) idx.forked = true
+      } catch {
+        /* partial or malformed line */
+      }
+    }
     const isUser = line.includes(B_USER)
     const isCommand = !isUser && line.includes(B_LOCAL_COMMAND)
     if (!isUser && !isCommand && !line.includes(B_ASSISTANT)) return
@@ -335,7 +350,8 @@ async function indexFile(file: string, prev: FileIndex | undefined, size: number
       if (ts > idx.lastTs) idx.lastTs = ts
       if (u.kind === 'prompt') {
         idx.promptCount++
-        if (r.uuid) idx.promptUuids.push(r.uuid)
+        // A fork is a conversation of its own: the prompts it copied must not tie it to its parent.
+        if (!r.forkedFrom && r.uuid) idx.promptUuids.push(r.uuid)
         if (!idx.firstPrompt && u.text) {
           idx.firstPrompt = u.text.slice(0, 200)
           idx.firstPromptTs = ts
@@ -395,8 +411,11 @@ const RESUBMIT_WINDOW_MS = 30 * 60_000
  * - files sharing a prompt uuid are copies (Claude Desktop copies history, uuids included, into a new file);
  * - files in the same directory whose opening prompts are ≥90% alike and were sent within 30 minutes are
  *   re-submits of one question (e.g. after fixing a typo), which get fresh uuids.
+ * A fork (`/branch`) also copies uuids, but marks the copies, and stays separate from its parent; only prompts typed
+ * in the fork count, and its copied opening prompt is not compared. Files with the same session UUID (one session
+ * stored in several project folders) are always one conversation.
  */
-function groupFamilies<T extends { idx: FileIndex; dir: string }>(files: T[]): T[][] {
+function groupFamilies<T extends { idx: FileIndex; dir: string; version: { id: string } }>(files: T[]): T[][] {
   const parent = files.map((_, i) => i)
   const root = (i: number): number => {
     while (parent[i] !== i) {
@@ -410,7 +429,8 @@ function groupFamilies<T extends { idx: FileIndex; dir: string }>(files: T[]): T
   }
   const owner = new Map<string, number>()
   files.forEach((f, i) => {
-    for (const u of f.idx.promptUuids) {
+    const keys = SESSION_ID.test(f.version.id) ? [`session:${f.version.id}`, ...f.idx.promptUuids] : f.idx.promptUuids
+    for (const u of keys) {
       const o = owner.get(u)
       if (o === undefined) owner.set(u, i)
       else union(i, o)
@@ -419,7 +439,7 @@ function groupFamilies<T extends { idx: FileIndex; dir: string }>(files: T[]): T
 
   const byStart = files
     .map((f, i) => ({ i, key: projectKeyOf(f.idx.firstCwd || f.dir), ts: f.idx.firstPromptTs || 0, text: (f.idx.firstPrompt || '').replace(/\s+/g, '').slice(0, 80) }))
-    .filter((x) => x.ts && x.text.length >= 8)
+    .filter((x) => x.ts && x.text.length >= 8 && !files[x.i].idx.forked)
     .sort((a, b) => a.ts - b.ts)
   for (let a = 0; a < byStart.length; a++) {
     for (let b = a + 1; b < byStart.length && byStart[b].ts - byStart[a].ts <= RESUBMIT_WINDOW_MS; b++) {
